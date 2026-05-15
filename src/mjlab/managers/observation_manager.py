@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Literal, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Sequence
 
 import numpy as np
 import torch
@@ -12,6 +12,9 @@ from mjlab.managers.manager_base import ManagerBase, ManagerTermBaseCfg
 from mjlab.utils.buffers import CircularBuffer, DelayBuffer
 from mjlab.utils.noise import noise_cfg, noise_model
 from mjlab.utils.noise.noise_cfg import NoiseCfg, NoiseModelCfg
+
+if TYPE_CHECKING:
+  from mjlab.viewer.debug_visualizer import DebugVisualizer
 
 
 @dataclass
@@ -257,6 +260,44 @@ class ObservationManager(ManagerBase):
       for mod in group_mods.values():
         mod.reset(env_ids=env_ids)
     return {}
+
+  def debug_vis(self, visualizer: "DebugVisualizer") -> None:
+    """Delegate debug visualization to class-based observation terms.
+
+    Only class-based terms with a ``reset`` method (i.e. those that appear in
+    ``_group_obs_class_term_cfgs``) are considered; function-form terms have
+    no ``self`` on which to hang draw state and are skipped. Mirrors the
+    pattern on ``RewardManager`` / ``EventManager`` / ``CommandManager``.
+
+    Note: when the same term cfg is reused across multiple groups (e.g.
+    actor + critic), ``ObservationManager._prepare_terms`` deep-copies the
+    cfg per group and each copy's ``func`` is an independent class instance.
+    Their ``debug_vis`` methods will each run once per frame; if that is
+    wasteful for your viz, dedupe inside the term (e.g. cache by group_name
+    on the visualizer).
+    """
+    for _, _, func in self.get_visualizable_terms():
+      func.debug_vis(visualizer)
+
+  def get_visualizable_terms(self) -> list[tuple[str, str, Any]]:
+    """Return ``(group_name, term_name, func)`` triples for class-based
+    observation terms that implement ``debug_vis``."""
+    results: list[tuple[str, str, Any]] = []
+    for group_name, class_term_cfgs in self._group_obs_class_term_cfgs.items():
+      for term_cfg in class_term_cfgs:
+        if not hasattr(term_cfg.func, "debug_vis"):
+          continue
+        name = next(
+          n
+          for n, c in zip(
+            self._group_obs_term_names[group_name],
+            self._group_obs_term_cfgs[group_name],
+            strict=False,
+          )
+          if c is term_cfg
+        )
+        results.append((group_name, name, term_cfg.func))
+    return results
 
   def _check_and_handle_nans(
     self, tensor: torch.Tensor, context: str, policy: str
