@@ -295,6 +295,13 @@ class ManagerBasedRlEnv:
       self.manager_visualizers["command_manager"] = self.command_manager
     self.manager_visualizers["event_manager"] = self.event_manager
     self.manager_visualizers["reward_manager"] = self.reward_manager
+    # ``ActionManager.debug_vis`` and ``ObservationManager.debug_vis`` walk
+    # class-based terms with a matching method and call it on the visualizer
+    # — function-form terms are skipped. Registering both here lets
+    # observation- and action-term-owned debug viz show up in the viewer
+    # alongside reward / event / command debug viz with no per-task wiring.
+    self.manager_visualizers["action_manager"] = self.action_manager
+    self.manager_visualizers["observation_manager"] = self.observation_manager
 
   def load_managers(self) -> None:
     """Load and initialize all managers.

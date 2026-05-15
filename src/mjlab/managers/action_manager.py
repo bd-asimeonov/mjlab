@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import abc
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 import torch
 from prettytable import PrettyTable
@@ -13,6 +13,7 @@ from mjlab.managers.manager_base import ManagerBase, ManagerTermBase
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
+  from mjlab.viewer.debug_visualizer import DebugVisualizer
 
 
 @dataclass(kw_only=True)
@@ -193,6 +194,29 @@ class ActionManager(ManagerBase):
       terms.append((name, term_actions.tolist()))
       idx += term.action_dim
     return terms
+
+  def debug_vis(self, visualizer: "DebugVisualizer") -> None:
+    """Delegate debug visualization to action terms that implement it.
+
+    Action terms are always class-based (every term subclasses ``ActionTerm``),
+    so any term may opt into viewer-time visualization by defining a
+    ``debug_vis(visualizer: DebugVisualizer)`` method. Terms without the method
+    are skipped. Mirrors the pattern on ``RewardManager`` /
+    ``EventManager`` / ``CommandManager``.
+    """
+    for _, term in self.get_visualizable_terms():
+      term.debug_vis(visualizer)
+
+  def get_visualizable_terms(self) -> list[tuple[str, Any]]:
+    """Return ``(name, term)`` pairs for action terms with a ``debug_vis`` method.
+
+    Typed as ``Any`` (rather than ``ActionTerm``) so the static type checker
+    accepts the optional ``debug_vis`` call without requiring every subclass
+    to declare it.
+    """
+    return [
+      (name, term) for name, term in self._terms.items() if hasattr(term, "debug_vis")
+    ]
 
   def _prepare_terms(self):
     self._term_names: list[str] = list()

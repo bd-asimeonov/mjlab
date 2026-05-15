@@ -8,6 +8,16 @@ Upcoming version (not yet released)
 Added
 ^^^^^
 
+- ``ObservationManager`` and ``ActionManager`` now expose
+  ``debug_vis(visualizer)`` that delegates to class-based terms with a
+  matching ``debug_vis`` method, mirroring the existing pattern on
+  ``RewardManager``, ``EventManager``, and ``CommandManager``.
+  ``ManagerBasedRlEnv.setup_manager_visualizers`` registers both, so
+  observation- and action-term-owned debug viz now show up in the viewer
+  alongside reward / event / command debug viz with no per-task wiring.
+  Each manager also exposes a ``get_visualizable_terms`` helper for
+  inspection — ``(name, term)`` pairs for actions and
+  ``(group_name, term_name, func)`` triples for observations.
 - Added ``--log-root`` CLI option to ``train``, ``play``, and ``evaluate``
   scripts for choosing where training logs are stored. Defaults to
   ``logs/rsl_rl`` (unchanged behavior). Useful for directing outputs to a
