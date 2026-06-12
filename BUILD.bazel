@@ -1,0 +1,39 @@
+load("@rules_python//python:defs.bzl", "py_library")
+
+exports_files(["pyproject.toml"])
+
+py_library(
+    name = "pkg",
+    srcs = glob(["src/mjlab/**/*.py"]),
+    data = glob(
+        ["src/mjlab/**/*"],
+        exclude = ["src/mjlab/**/*.py"],
+    ),
+    imports = ["src"],
+    visibility = ["//visibility:public"],
+    # The deps list must be kept in sync with [project].dependencies in the mjlab pyproject.toml:
+    # https://git.bostondynamics.com/Externals/mjlab
+    # Package versions are handled automatically by rt/python/psi/mjlab_requirements.in,
+    # except mujoco_warp, which must be updated manually.
+    deps = [
+        "@mujoco_warp//:pkg",
+        "@psi_pip_deps//imageio_ffmpeg",
+        "@psi_pip_deps//mediapy",
+        "@psi_pip_deps//mjviser",
+        "@psi_pip_deps//mujoco",
+        "@psi_pip_deps//onnxscript",
+        "@psi_pip_deps//prettytable",
+        "@psi_pip_deps//rsl_rl_lib",
+        "@psi_pip_deps//scipy",
+        "@psi_pip_deps//tensorboard",
+        "@psi_pip_deps//tensordict",
+        "@psi_pip_deps//torch",
+        "@psi_pip_deps//torchrunx",
+        "@psi_pip_deps//tqdm",
+        "@psi_pip_deps//trimesh",
+        "@psi_pip_deps//tyro",
+        "@psi_pip_deps//viser",
+        "@psi_pip_deps//wandb",
+        "@psi_pip_deps//warp_lang",
+    ],
+)
