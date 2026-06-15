@@ -13,6 +13,7 @@ from mjlab.actuator.xml_actuator import XmlActuatorCfg
 from mjlab.entity import Entity, EntityArticulationInfoCfg, EntityCfg
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp import (
+  builtin_sensor,
   joint_pos_rel,
   joint_vel_rel,
   reset_joints_by_offset,
@@ -34,6 +35,7 @@ from mjlab.rl import (
   RslRlPpoAlgorithmCfg,
 )
 from mjlab.scene import SceneCfg
+from mjlab.sensor import BuiltinSensorCfg, ObjRef
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 from mjlab.viewer import ViewerConfig
@@ -50,6 +52,12 @@ _HINGE_CFG = SceneEntityCfg("cartpole", joint_names=("hinge_1",))
 
 def _get_spec() -> mujoco.MjSpec:
   return mujoco.MjSpec.from_file(str(_CARTPOLE_XML))
+
+
+def _get_spec_with_pole_tip() -> mujoco.MjSpec:
+  spec = mujoco.MjSpec.from_file(str(_CARTPOLE_XML))
+  spec.body("pole_1").add_site(name="pole_tip", pos=[0, 0, 1], size=[0.01, 0.01, 0.01])
+  return spec
 
 
 _CARTPOLE_ARTICULATION = EntityArticulationInfoCfg(
@@ -143,6 +151,31 @@ def cartpole_smooth_reward(
   # Pole angular velocity.
   hinge_vel = asset.data.joint_vel[:, hinge_cfg.joint_ids].squeeze(-1)
   small_velocity = (1 + _gaussian_tolerance(hinge_vel, margin=5.0)) / 2
+
+  return upright * centered * small_control * small_velocity
+
+
+def cartpole_xpos_reward(
+  env: "ManagerBasedRlEnv",
+  pole_tip_pos_sensor: str = "cartpole/pole_tip_pos",
+  cart_body_pos_sensor: str = "cartpole/cart_body_pos",
+  pole_tip_linvel_sensor: str = "cartpole/pole_tip_linvel",
+) -> torch.Tensor:
+  """Swingup reward using MuJoCo frame sensors instead of EntityData xpos fields."""
+  tip_pos = env.scene[pole_tip_pos_sensor].data  # [N, 3]
+  cart_pos = env.scene[cart_body_pos_sensor].data  # [N, 3]
+  tip_linvel = env.scene[pole_tip_linvel_sensor].data  # [N, 3]
+
+  # Pole length is 1.0m (see cartpole.xml), so tip_z - cart_z ranges from -1 (hanging) to +1 (upright).
+  upright = (tip_pos[:, 2] - cart_pos[:, 2] + 1.0) / 2.0
+  cart_x = cart_pos[:, 0]
+  centered = (1 + _gaussian_tolerance(cart_x, margin=2.0)) / 2
+
+  control = env.action_manager.action.squeeze(-1)
+  small_control = (4 + _quadratic_tolerance(control, margin=1.0)) / 5
+
+  tip_speed = tip_linvel.norm(dim=-1)
+  small_velocity = (1 + _gaussian_tolerance(tip_speed, margin=5.0)) / 2
 
   return upright * centered * small_control * small_velocity
 
@@ -265,6 +298,75 @@ def cartpole_swingup_env_cfg(
   if play:
     cfg.episode_length_s = 1e10
     cfg.observations["actor"].enable_corruption = False
+  return cfg
+
+
+def cartpole_swingup_xpos_env_cfg(
+  play: bool = False,
+) -> ManagerBasedRlEnvCfg:
+  """Swingup task where reward and observations use MuJoCo frame sensors.
+
+  Identical to the standard swingup task except:
+  - Observations include the pole_tip site position and cart body position.
+  - Reward is computed from MuJoCo frame sensors instead of joint angles.
+  """
+  cfg = _make_env_cfg(swing_up=True)
+
+  cfg.scene.entities["cartpole"] = EntityCfg(
+    spec_fn=_get_spec_with_pole_tip,
+    articulation=_CARTPOLE_ARTICULATION,
+    init_state=_SWINGUP_INIT,
+  )
+  cfg.scene.sensors = (
+    BuiltinSensorCfg(
+      name="pole_tip_pos",
+      sensor_type="framepos",
+      obj=ObjRef(type="site", name="pole_tip", entity="cartpole"),
+    ),
+    BuiltinSensorCfg(
+      name="cart_body_pos",
+      sensor_type="framepos",
+      obj=ObjRef(type="body", name="cart", entity="cartpole"),
+    ),
+    BuiltinSensorCfg(
+      name="pole_tip_linvel",
+      sensor_type="framelinvel",
+      obj=ObjRef(type="site", name="pole_tip", entity="cartpole"),
+    ),
+  )
+
+  hinge_cfg = SceneEntityCfg("cartpole", joint_names=("hinge_1",))
+  cart_joint_cfg = SceneEntityCfg("cartpole", joint_names=("slider",))
+  actor_terms = {
+    "pole_tip_pos": ObservationTermCfg(
+      func=builtin_sensor,
+      params={"sensor_name": "cartpole/pole_tip_pos"},
+    ),
+    "cart_body_pos": ObservationTermCfg(
+      func=builtin_sensor,
+      params={"sensor_name": "cartpole/cart_body_pos"},
+    ),
+    "cart_vel": ObservationTermCfg(
+      func=joint_vel_rel,
+      params={"asset_cfg": cart_joint_cfg},
+    ),
+    "pole_vel": ObservationTermCfg(
+      func=joint_vel_rel,
+      params={"asset_cfg": hinge_cfg},
+    ),
+  }
+  cfg.observations = {
+    "actor": ObservationGroupCfg(actor_terms, enable_corruption=True),
+    "critic": ObservationGroupCfg({**actor_terms}),
+  }
+  cfg.rewards = {
+    "xpos_reward": RewardTermCfg(func=cartpole_xpos_reward, weight=1.0),
+  }
+
+  if play:
+    cfg.episode_length_s = 1e10
+    cfg.observations["actor"].enable_corruption = False
+
   return cfg
 
 

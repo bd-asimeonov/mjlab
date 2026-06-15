@@ -154,6 +154,7 @@ class MujocoCfg:
 
 @dataclass(kw_only=True)
 class SimulationCfg:
+  backend: Literal["mjwarp", "mujoco"] = "mjwarp"
   nconmax: int | None = None
   """Number of contacts to allocate per world.
 

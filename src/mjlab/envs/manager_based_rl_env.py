@@ -38,6 +38,7 @@ from mjlab.managers.termination_manager import TerminationManager, TerminationTe
 from mjlab.scene import Scene
 from mjlab.scene.scene import SceneCfg
 from mjlab.sim import SimulationCfg
+from mjlab.sim.mujoco_sim import MuJoCoSimulation
 from mjlab.sim.sim import Simulation
 from mjlab.utils import random as random_utils
 from mjlab.utils.logging import print_info
@@ -196,18 +197,30 @@ class ManagerBasedRlEnv:
 
     # Initialize scene and simulation.
     self.scene = Scene(self.cfg.scene, device=device)
-    self.sim = Simulation(
-      num_envs=self.scene.num_envs,
-      cfg=self.cfg.sim,
-      spec=self.scene.spec,
-      variant_info=self.scene.collect_variant_info(),
-      device=device,
-    )
+    if self.cfg.sim.backend == "mujoco":
+      # collect_variant_info() returns an empty list for tasks that don't use mesh variants
+      if self.scene.collect_variant_info():
+        msg = "Mesh variants are not yet supported for MuJoCo simulation."
+        raise NotImplementedError(msg)
+      self.sim = MuJoCoSimulation(  # MuJoCoSimulation duck-types Simulation
+        num_envs=self.scene.num_envs,
+        cfg=self.cfg.sim,
+        spec=self.scene.spec,
+        device=device,
+      )
+    else:
+      self.sim = Simulation(
+        num_envs=self.scene.num_envs,
+        cfg=self.cfg.sim,
+        spec=self.scene.spec,
+        variant_info=self.scene.collect_variant_info(),
+        device=device,
+      )
 
     self.scene.initialize(
       mj_model=self.sim.mj_model,
-      model=self.sim.model,
-      data=self.sim.data,
+      model=self.sim.model,  # type: ignore[arg-type]
+      data=self.sim.data,  # type: ignore[arg-type]
     )
 
     # Wire sensor context to simulation for sense_graph.
