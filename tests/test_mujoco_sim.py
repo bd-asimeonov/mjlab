@@ -36,7 +36,9 @@ def mj_model() -> mujoco.MjModel:
 
 @pytest.fixture
 def mujoco_sim(mj_model: mujoco.MjModel) -> MuJoCoSimulation:
-  return MuJoCoSimulation(num_envs=4, cfg=SimulationCfg(), model=mj_model)
+  return MuJoCoSimulation(
+    num_envs=4, cfg=SimulationCfg(backend="mujoco"), model=mj_model
+  )
 
 
 @pytest.fixture
@@ -44,7 +46,7 @@ def mujoco_sim_gpu(mj_model: mujoco.MjModel) -> MuJoCoSimulation:
   if not torch.cuda.is_available():
     pytest.skip("CUDA not available")
   return MuJoCoSimulation(
-    num_envs=4, cfg=SimulationCfg(), model=mj_model, device="cuda"
+    num_envs=4, cfg=SimulationCfg(backend="mujoco"), model=mj_model, device="cuda"
   )
 
 
@@ -233,7 +235,9 @@ def mj_model_mocap() -> mujoco.MjModel:
 
 @pytest.fixture
 def mujoco_sim_mocap(mj_model_mocap: mujoco.MjModel) -> MuJoCoSimulation:
-  return MuJoCoSimulation(num_envs=4, cfg=SimulationCfg(), model=mj_model_mocap)
+  return MuJoCoSimulation(
+    num_envs=4, cfg=SimulationCfg(backend="mujoco"), model=mj_model_mocap
+  )
 
 
 def test_mocap_flows_into_physics(mujoco_sim_mocap: MuJoCoSimulation) -> None:

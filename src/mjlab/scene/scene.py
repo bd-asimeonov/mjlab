@@ -14,6 +14,7 @@ from mjlab.entity import Entity, EntityCfg
 from mjlab.entity.variants import VariantMetadata
 from mjlab.sensor import BuiltinSensor, RayCastSensor, Sensor, SensorCfg
 from mjlab.sensor.camera_sensor import CameraSensor
+from mjlab.sensor.mujoco_sensor_context import MuJoCoSensorContext
 from mjlab.sensor.sensor_context import SensorContext
 from mjlab.terrains.terrain_entity import TerrainEntity, TerrainEntityCfg
 from mjlab.utils.spec import export_spec, non_default_option_fields
@@ -57,7 +58,7 @@ class Scene:
     self._sensors: dict[str, Sensor] = {}
     self._terrain: TerrainEntity | None = None
     self._default_env_origins: torch.Tensor | None = None
-    self._sensor_context: SensorContext | None = None
+    self._sensor_context: SensorContext | MuJoCoSensorContext | None = None
 
     self._spec = mujoco.MjSpec.from_file(str(_SCENE_XML))
     if self._cfg.extent is not None:
@@ -155,7 +156,7 @@ class Scene:
   # Methods.
 
   @property
-  def sensor_context(self) -> SensorContext | None:
+  def sensor_context(self) -> SensorContext | MuJoCoSensorContext | None:
     """Shared sensing resources, or None if no cameras/raycasts."""
     return self._sensor_context
 
@@ -173,19 +174,35 @@ class Scene:
     for sensor in self._sensors.values():
       sensor.initialize(mj_model, model, data, self._device)
 
-    # Create SensorContext if any sensors require it.
+    # Create the appropriate sensor context if any sensors require it.
     ctx_sensors = [s for s in self._sensors.values() if s.requires_sensor_context]
     if ctx_sensors:
+      # Lazy import: mjlab.sim transitively imports scene via the managers
+      # subpackage, so a module-level import would cycle.
+      from mjlab.sim.mujoco_sim import MuJoCoSimData
+
       camera_sensors = [s for s in ctx_sensors if isinstance(s, CameraSensor)]
       raycast_sensors = [s for s in ctx_sensors if isinstance(s, RayCastSensor)]
-      self._sensor_context = SensorContext(
-        mj_model=mj_model,
-        model=model,
-        data=data,
-        camera_sensors=camera_sensors,
-        raycast_sensors=raycast_sensors,
-        device=self._device,
-      )
+      if isinstance(data, MuJoCoSimData):
+        if len(raycast_sensors) > 0:
+          raise NotImplementedError(
+            "Raycast sensors are not yet supported on the MuJoCo backend."
+          )
+        self._sensor_context = MuJoCoSensorContext(
+          mj_model=mj_model,
+          sim_data=data,
+          camera_sensors=camera_sensors,
+          device=self._device,
+        )
+      else:
+        self._sensor_context = SensorContext(
+          mj_model=mj_model,
+          model=model,
+          data=data,
+          camera_sensors=camera_sensors,
+          raycast_sensors=raycast_sensors,
+          device=self._device,
+        )
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     for ent in self._entities.values():

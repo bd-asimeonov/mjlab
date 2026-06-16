@@ -105,7 +105,7 @@ def create_raycast_sensor_scene(device: str, num_envs: int = 2):
   sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=model, device=device)
   scene.initialize(sim.mj_model, sim.model, sim.data)
   if scene.sensor_context is not None:
-    sim.set_sensor_context(scene.sensor_context)
+    sim.set_sensor_context(scene.sensor_context)  # type: ignore[arg-type]
 
   return scene, sim
 

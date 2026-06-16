@@ -225,7 +225,7 @@ class ManagerBasedRlEnv:
 
     # Wire sensor context to simulation for sense_graph.
     if self.scene.sensor_context is not None:
-      self.sim.set_sensor_context(self.scene.sensor_context)
+      self.sim.set_sensor_context(self.scene.sensor_context)  # type: ignore[arg-type]
 
     # Print environment info.
     print_info("")
@@ -542,6 +542,8 @@ class ManagerBasedRlEnv:
     if self._offline_renderer is not None:
       self._offline_renderer.close()
     self.recorder_manager.close()
+    if isinstance(self.sim, MuJoCoSimulation):
+      self.sim.close()
 
   @staticmethod
   def seed(seed: int = -1) -> int:

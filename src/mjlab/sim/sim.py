@@ -230,6 +230,9 @@ class Simulation:
     variant_info: list[tuple[str, VariantMetadata]] | None = None,
   ):
     self.cfg = cfg
+    if cfg.backend != "mjwarp":
+      msg = f'For Simulation, cfg.backend must be "mjwarp", got "{cfg.backend}"'
+      raise ValueError(msg)
     self.device = device
     self.wp_device = wp.get_device(self.device)
     self.num_envs = num_envs

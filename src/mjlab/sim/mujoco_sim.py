@@ -1,6 +1,7 @@
 """MuJoCo simulation using mujoco.rollout."""
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import mujoco
 import mujoco.rollout
@@ -9,6 +10,9 @@ import psutil
 import torch
 
 from mjlab.sim.sim import SimulationCfg
+
+if TYPE_CHECKING:
+  from mjlab.sensor.mujoco_sensor_context import MuJoCoSensorContext
 
 
 @dataclass
@@ -90,6 +94,10 @@ class MuJoCoSimulation:
     Raises:
         ValueError: If neither ``model`` nor ``spec`` is provided.
     """
+    if cfg.backend != "mujoco":
+      msg = f'For MuJoCoSimulation, cfg.backend must be "mujoco", got "{cfg.backend}"'
+      raise ValueError(msg)
+
     if spec is not None:
       compiled = spec.compile()
       cfg.mujoco.apply(compiled)
@@ -209,6 +217,8 @@ class MuJoCoSimulation:
     )  # psutil.cpu_count() returns None if undetermined
     self._rollout = mujoco.rollout.Rollout(nthread=nthread)
     self._thread_data = [mujoco.MjData(mj_model) for _ in range(nthread)]
+
+    self._sensor_context: "MuJoCoSensorContext | None" = None
 
     # Pre-allocated float64 numpy buffers for mujoco.rollout (always CPU).
     self._state_buf = np.zeros((num_envs, self._nstate), dtype=np.float64)
@@ -338,10 +348,23 @@ class MuJoCoSimulation:
       self._data.mocap_quat[env_ids] = self._default_mocap_quat[env_ids]
 
   def sense(self) -> None:
-    """No-op: sensordata is populated by rollout during step()."""
+    """Render all camera sensors via the attached MuJoCoSensorContext.
 
-  def set_sensor_context(self, ctx: object) -> None:
-    """No-op: no GPU sensor context for the MuJoCo backend."""
+    Non-camera sensordata is populated by mujoco.rollout during step(); this
+    method only drives camera rendering. No-op when no context is attached.
+    """
+    if self._sensor_context is not None:
+      self._sensor_context.render_all()
+
+  def set_sensor_context(self, ctx: "MuJoCoSensorContext | None") -> None:
+    """Attach a MuJoCoSensorContext (or detach by passing None)."""
+    self._sensor_context = ctx
+
+  def close(self) -> None:
+    """Release simulation resources, including any attached sensor context."""
+    if self._sensor_context is not None:
+      self._sensor_context.close()
+      self._sensor_context = None
 
   def expand_model_fields(self, fields: tuple[str, ...]) -> None:
     """No-op: per-env model copies are not implemented for the MuJoCo backend."""

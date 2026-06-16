@@ -51,7 +51,7 @@ def _make_scene_and_sim(
   sim = Simulation(num_envs=num_envs, cfg=SimulationCfg(), model=model, device=device)
   scene.initialize(sim.mj_model, sim.model, sim.data)
   if scene.sensor_context is not None:
-    sim.set_sensor_context(scene.sensor_context)
+    sim.set_sensor_context(scene.sensor_context)  # type: ignore[arg-type]
   return scene, sim
 
 
@@ -284,13 +284,13 @@ def test_expand_cam_intrinsic_disables_precomputed_rays(device):
   assert scene.sensor_context is not None
 
   # Before expansion: precomputed rays enabled.
-  rc = scene.sensor_context.render_context
+  rc = scene.sensor_context.render_context  # type: ignore[union-attr]
   assert rc.use_precomputed_rays is True
 
   sim.expand_model_fields(("cam_intrinsic",))
 
   # After expansion: precomputed rays disabled.
-  rc = scene.sensor_context.render_context
+  rc = scene.sensor_context.render_context  # type: ignore[union-attr]
   assert rc.use_precomputed_rays is False
 
 
