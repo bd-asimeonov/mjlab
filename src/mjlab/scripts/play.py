@@ -49,7 +49,7 @@ class PlayConfig:
   viewer: Literal["auto", "native", "viser"] = "auto"
   no_terminations: bool = False
   """Disable all termination conditions (useful for viewing motions with dummy agents)."""
-  sim_backend: Literal["mjwarp", "mujoco"] | None = None
+  sim_backend: Literal["mjwarp", "mujoco", "mujoco_with_kinematics"] | None = None
   """Override the simulation backend. If None, uses the task's default."""
   log_root: str = "logs/rsl_rl"
   """Root directory under which experiment logs are written."""

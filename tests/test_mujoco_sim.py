@@ -3,10 +3,16 @@
 """Characterization tests for the MuJoCo simulation backend."""
 
 import mujoco
+import numpy as np
 import pytest
 import torch
 
-from mjlab.sim.mujoco_sim import MuJoCoSimulation
+from mjlab.sim.mujoco_sim import (
+  MuJoCoKinematics,
+  MuJoCoSimDataWithKinematics,
+  MuJoCoSimulation,
+  MuJoCoSimulationWithKinematics,
+)
 from mjlab.sim.sim import SimulationCfg
 
 _CARTPOLE_XML = """
@@ -128,6 +134,163 @@ def test_forward_is_noop(mujoco_sim: MuJoCoSimulation):
   torch.testing.assert_close(mujoco_sim.data.qvel, qvel_before)
 
 
+def test_kinematics_matches_mj_forward(
+  mujoco_sim: MuJoCoSimulation, mj_model: mujoco.MjModel
+):
+  """The mj_kinematics->mj_comPos->mj_comVel chain matches a full mj_forward.
+
+  Guards the swap away from full mj_forward in MuJoCoKinematics.forward: the cheaper
+  chain must still produce identical xpos/xquat/subtree_com/cvel for every env.
+  """
+  mujoco_sim.data.ctrl[:] = 1.0
+  for _ in range(5):
+    mujoco_sim.step()
+
+  kin = MuJoCoKinematics(mujoco_sim)
+  kin.forward(mujoco_sim)
+
+  ref = mujoco.MjData(mj_model)
+  qpos = mujoco_sim.data.qpos.cpu().numpy()
+  qvel = mujoco_sim.data.qvel.cpu().numpy()
+  for i in range(mujoco_sim.num_envs):
+    ref.qpos[:] = qpos[i]
+    ref.qvel[:] = qvel[i]
+    mujoco.mj_forward(mj_model, ref)
+    np.testing.assert_allclose(kin.body_xpos[i], ref.xpos, atol=1e-9)
+    np.testing.assert_allclose(kin.body_xquat[i], ref.xquat, atol=1e-9)
+    np.testing.assert_allclose(kin.subtree_com[i], ref.subtree_com, atol=1e-9)
+    np.testing.assert_allclose(kin.cvel[i], ref.cvel, atol=1e-9)
+    np.testing.assert_allclose(
+      kin.body_xmat[i], ref.xmat.reshape(mj_model.nbody, 3, 3), atol=1e-9
+    )
+
+
+def test_kinematics_shared_scratch_refreshes_mjdata(mj_model: mujoco.MjModel):
+  """A shared scratch MjData is forwarded in place (the teleop_client wiring).
+
+  teleop passes scratch_mjdata=sim.mj_data so one forward() also refreshes the buffer
+  the native viewer and scene-snapshot publisher read.
+  """
+  sim = MuJoCoSimulation(
+    num_envs=1, cfg=SimulationCfg(backend="mujoco"), model=mj_model
+  )
+  sim.data.ctrl[:] = 1.0
+  for _ in range(5):
+    sim.step()
+
+  kin = MuJoCoKinematics(sim, scratch_mjdata=sim.mj_data)
+  kin.forward(sim)
+
+  np.testing.assert_allclose(
+    sim.mj_data.qpos, sim.data.qpos[0].cpu().numpy(), atol=1e-9
+  )
+  np.testing.assert_allclose(sim.mj_data.xpos, kin.body_xpos[0], atol=1e-12)
+
+
+def test_base_sim_data_has_no_kinematics(mujoco_sim: MuJoCoSimulation):
+  """The plain 'mujoco' backend exposes no derived-kinematics fields on data."""
+  assert not isinstance(mujoco_sim.data, MuJoCoSimDataWithKinematics)
+  assert not hasattr(mujoco_sim.data, "xpos")
+  # forward() against a base sim only fills its own buffers; it must not raise.
+  MuJoCoKinematics(mujoco_sim).forward(mujoco_sim)
+
+
+def _assert_data_matches_qpos(
+  sim: MuJoCoSimulationWithKinematics,
+  mj_model: mujoco.MjModel,
+  qpos: np.ndarray | None = None,
+  qvel: np.ndarray | None = None,
+) -> None:
+  """data.xpos/xquat/subtree_com/cvel reflect a full mj_forward of qpos/qvel.
+
+  Defaults to the sim's current data.qpos/qvel, which is what forward() and reset()
+  leave the kinematics consistent with. step() refreshes kinematics from the
+  pre-step state before advancing physics, so its expected state is the pre-step
+  qpos/qvel, passed explicitly here.
+  """
+  ref = mujoco.MjData(mj_model)
+  if qpos is None:
+    qpos = sim.data.qpos.cpu().numpy()
+  if qvel is None:
+    qvel = sim.data.qvel.cpu().numpy()
+  for i in range(sim.num_envs):
+    ref.qpos[:] = qpos[i]
+    ref.qvel[:] = qvel[i]
+    mujoco.mj_forward(mj_model, ref)
+    np.testing.assert_allclose(sim.data.xpos[i].cpu().numpy(), ref.xpos, atol=1e-5)
+    np.testing.assert_allclose(sim.data.xquat[i].cpu().numpy(), ref.xquat, atol=1e-5)
+    np.testing.assert_allclose(
+      sim.data.subtree_com[i].cpu().numpy(), ref.subtree_com, atol=1e-5
+    )
+    np.testing.assert_allclose(sim.data.cvel[i].cpu().numpy(), ref.cvel, atol=1e-5)
+
+
+def test_with_kinematics_step_forward_reset_refresh_data(mj_model: mujoco.MjModel):
+  """The sim itself refreshes data kinematics inside step()/forward()/reset().
+
+  Folding the MuJoCoKinematics engine into MuJoCoSimulationWithKinematics means
+  callers never run a separate forward pass. step() refreshes kinematics from the
+  pre-step state before advancing physics, so after step() data.xpos/... reflect the
+  pre-step qpos/qvel and lag the post-step qpos by one step. forward() and reset()
+  refresh after updating state, so they leave data consistent with the current state.
+  """
+  sim = MuJoCoSimulationWithKinematics(
+    num_envs=4, cfg=SimulationCfg(backend="mujoco_with_kinematics"), model=mj_model
+  )
+  assert isinstance(sim.data, MuJoCoSimDataWithKinematics)
+
+  sim.data.ctrl[:] = 1.0
+  for _ in range(4):
+    sim.step()
+  # step() refreshes kinematics from the current (pre-step) state, then advances
+  # physics, so the next step() leaves data.xpos reflecting this captured state.
+  pre_qpos = sim.data.qpos.clone().cpu().numpy()
+  pre_qvel = sim.data.qvel.clone().cpu().numpy()
+  sim.step()
+  _assert_data_matches_qpos(sim, mj_model, qpos=pre_qpos, qvel=pre_qvel)  # lags 1 step
+
+  sim.forward()
+  _assert_data_matches_qpos(sim, mj_model)  # forward() refreshed (current state)
+
+  sim.reset()
+  _assert_data_matches_qpos(sim, mj_model)  # reset() refreshed (default state)
+
+
+def test_with_kinematics_refreshes_scratch_mjdata(mj_model: mujoco.MjModel):
+  """step() forwards the shared scratch mj_data the scene-snapshot publisher reads.
+
+  step() refreshes kinematics from the pre-step state before advancing physics, so
+  the scratch mj_data and data.xpos are both forwarded from that pre-step qpos and
+  agree with each other, while data.qpos has already advanced one step ahead.
+  """
+  sim = MuJoCoSimulationWithKinematics(
+    num_envs=1, cfg=SimulationCfg(backend="mujoco_with_kinematics"), model=mj_model
+  )
+  sim.data.ctrl[:] = 1.0
+  for _ in range(4):
+    sim.step()
+  pre_qpos = sim.data.qpos[0].clone().cpu().numpy()
+  sim.step()
+  # The final step() forwarded the scratch mj_data from the pre-step qpos and
+  # published data.xpos from that same forward, so the two agree.
+  np.testing.assert_allclose(sim.mj_data.qpos, pre_qpos, atol=1e-6)
+  np.testing.assert_allclose(
+    sim.mj_data.xpos, sim.data.xpos[0].cpu().numpy(), atol=1e-6
+  )
+
+
+def test_wrong_backend_rejected(mj_model: mujoco.MjModel):
+  """Each sim class validates cfg.backend against the variant it implements."""
+  with pytest.raises(ValueError, match="mujoco"):
+    MuJoCoSimulation(
+      num_envs=1, cfg=SimulationCfg(backend="mujoco_with_kinematics"), model=mj_model
+    )
+  with pytest.raises(ValueError, match="mujoco_with_kinematics"):
+    MuJoCoSimulationWithKinematics(
+      num_envs=1, cfg=SimulationCfg(backend="mujoco"), model=mj_model
+    )
+
+
 def test_end_to_end_cartpole():
   """ManagerBasedRlEnv with backend='mujoco' runs a step with correct output shapes."""
   from mjlab.envs import ManagerBasedRlEnv
@@ -151,6 +314,25 @@ def test_end_to_end_cartpole():
     )  # cart_pos(1) + pole_angle(2) + cart_vel(1) + pole_vel(1)
     assert reward.shape == (4,)
     assert terminated.shape == (4,)
+  finally:
+    env.close()
+
+
+def test_end_to_end_with_kinematics_backend():
+  """backend='mujoco_with_kinematics' makes the env build the kinematics sim."""
+  from mjlab.envs import ManagerBasedRlEnv
+  from mjlab.tasks.cartpole.cartpole_env_cfg import cartpole_balance_env_cfg
+
+  cfg = cartpole_balance_env_cfg()
+  cfg.sim.backend = "mujoco_with_kinematics"
+  cfg.scene.num_envs = 2
+
+  env = ManagerBasedRlEnv(cfg=cfg, device="cpu")
+  try:
+    assert isinstance(env.sim, MuJoCoSimulationWithKinematics)
+    assert isinstance(env.sim.data, MuJoCoSimDataWithKinematics)
+    env.reset()
+    env.step(torch.zeros(2, env.single_action_space.shape[0]))
   finally:
     env.close()
 

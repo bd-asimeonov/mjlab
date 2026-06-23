@@ -38,7 +38,7 @@ from mjlab.managers.termination_manager import TerminationManager, TerminationTe
 from mjlab.scene import Scene
 from mjlab.scene.scene import SceneCfg
 from mjlab.sim import SimulationCfg
-from mjlab.sim.mujoco_sim import MuJoCoSimulation
+from mjlab.sim.mujoco_sim import MuJoCoSimulation, MuJoCoSimulationWithKinematics
 from mjlab.sim.sim import Simulation
 from mjlab.utils import random as random_utils
 from mjlab.utils.logging import print_info
@@ -197,12 +197,19 @@ class ManagerBasedRlEnv:
 
     # Initialize scene and simulation.
     self.scene = Scene(self.cfg.scene, device=device)
-    if self.cfg.sim.backend == "mujoco":
+    if self.cfg.sim.backend in ("mujoco", "mujoco_with_kinematics"):
       # collect_variant_info() returns an empty list for tasks that don't use mesh variants
       if self.scene.collect_variant_info():
         msg = "Mesh variants are not yet supported for MuJoCo simulation."
         raise NotImplementedError(msg)
-      self.sim = MuJoCoSimulation(  # MuJoCoSimulation duck-types Simulation
+      # The _with_kinematics variant adds derived body kinematics (xpos/xquat/
+      # subtree_com/cvel) to sim.data for entity.data accessors; see MuJoCoKinematics.
+      sim_cls = (
+        MuJoCoSimulationWithKinematics
+        if self.cfg.sim.backend == "mujoco_with_kinematics"
+        else MuJoCoSimulation
+      )
+      self.sim = sim_cls(  # MuJoCoSimulation duck-types Simulation
         num_envs=self.scene.num_envs,
         cfg=self.cfg.sim,
         spec=self.scene.spec,
@@ -454,6 +461,9 @@ class ManagerBasedRlEnv:
       self.sim.step()
       self.scene.update(dt=self.physics_dt)
       self.metrics_manager.compute_substep()
+      # Call the substep callback if defined
+      if self.sim.cfg.substep_callback is not None:
+        self.sim.cfg.substep_callback(self)
 
     # Update env counters.
     self.episode_length_buf += 1

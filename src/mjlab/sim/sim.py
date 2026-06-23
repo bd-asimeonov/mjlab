@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import typing
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -17,18 +18,20 @@ from mjlab.sim.randomization import expand_model_fields
 from mjlab.sim.sim_data import TorchArray, WarpBridge
 from mjlab.utils.nan_guard import NanGuard, NanGuardCfg
 
-if TYPE_CHECKING:
-  from mjlab.entity.variants import VariantMetadata
-  from mjlab.sensor.sensor_context import SensorContext
-
 # Type aliases for better IDE support while maintaining runtime compatibility
 # At runtime, WarpBridge wraps the actual MJWarp objects.
 if TYPE_CHECKING:
+  from mjlab.entity.variants import VariantMetadata
+  from mjlab.envs.manager_based_rl_env import ManagerBasedRlEnv
+  from mjlab.sensor.sensor_context import SensorContext
+
   ModelBridge = mjwarp.Model
   DataBridge = mjwarp.Data
+  SubstepCallback = typing.Callable[[ManagerBasedRlEnv], None]
 else:
   ModelBridge = WarpBridge
   DataBridge = WarpBridge
+  SubstepCallback = typing.Callable[..., None]
 
 # Minimum CUDA driver version supported for conditional CUDA graphs.
 _GRAPH_CAPTURE_MIN_DRIVER = (12, 4)
@@ -154,7 +157,7 @@ class MujocoCfg:
 
 @dataclass(kw_only=True)
 class SimulationCfg:
-  backend: Literal["mjwarp", "mujoco"] = "mjwarp"
+  backend: Literal["mjwarp", "mujoco", "mujoco_with_kinematics"] = "mjwarp"
   nconmax: int | None = None
   """Number of contacts to allocate per world.
 
@@ -176,6 +179,8 @@ class SimulationCfg:
   """Deprecated and ignored. Parallel linesearch was removed in MuJoCo Warp 3.10."""
   mujoco: MujocoCfg = field(default_factory=MujocoCfg)
   nan_guard: NanGuardCfg = field(default_factory=NanGuardCfg)
+  substep_callback: SubstepCallback | None = None
+  """Callback invoked at the end of each substep with the env instance as the argument."""
 
   def __post_init__(self) -> None:
     if self.ls_parallel is not None:

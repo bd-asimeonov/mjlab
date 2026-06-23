@@ -1,7 +1,7 @@
 """MuJoCo simulation using mujoco.rollout."""
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import mujoco
 import mujoco.rollout
@@ -23,6 +23,14 @@ class MuJoCoSimData:
   nworld, time, qpos, qvel, ctrl, sensordata, mocap_pos/mocap_quat (initialized
   from model defaults), and zeroed xfrc/qfrc buffers that the native viewer reads
   when rendering.
+
+  Derived body kinematics (xpos/xquat/subtree_com/cvel) are intentionally absent
+  for efficiency as they are not produced by `mujoco.rollout`. Consumers that need
+  them via entity.data have two options:
+    1. Add sensors for all necesary derived body kinematics
+    2. Use ``MuJoCoSimDataWithKinematics`` instead, see the
+  ``mujoco_with_kinematics`` backend and the MuJoCoKinematics class.
+  Option 1 is best for applications where speed is important
   """
 
   nworld: int
@@ -40,6 +48,22 @@ class MuJoCoSimData:
   # only — they do not flow into rollout.
   xfrc_applied: torch.Tensor  # [N, nbody, 6]
   qfrc_applied: torch.Tensor  # [N, nv]
+
+
+@dataclass
+class MuJoCoSimDataWithKinematics(MuJoCoSimData):
+  """``MuJoCoSimData`` augmented with derived body kinematics.
+
+  Consumed by entity.data accessors (body_link_*, root_*). mujoco.rollout does not
+  write these back, so they are refreshed externally each substep by a
+  ``MuJoCoKinematics`` instance (see psi teleop_client), which writes through these
+  torch tensors.
+  """
+
+  xpos: torch.Tensor  # [N, nbody, 3]
+  xquat: torch.Tensor  # [N, nbody, 4]
+  subtree_com: torch.Tensor  # [N, nbody, 3]
+  cvel: torch.Tensor  # [N, nbody, 6]
 
 
 # TODO: MuJoCoModelBridge should be expanded to expose more information from the MjModel. jnt_range
@@ -69,6 +93,9 @@ class MuJoCoSimulation:
   meaningful performance difference between CPU and GPU devices.
   """
 
+  # cfg.backend must equal this value
+  _BACKEND: ClassVar[str] = "mujoco"
+
   def __init__(
     self,
     num_envs: int,
@@ -94,8 +121,11 @@ class MuJoCoSimulation:
     Raises:
         ValueError: If neither ``model`` nor ``spec`` is provided.
     """
-    if cfg.backend != "mujoco":
-      msg = f'For MuJoCoSimulation, cfg.backend must be "mujoco", got "{cfg.backend}"'
+    if cfg.backend != self._BACKEND:
+      msg = (
+        f'For {type(self).__name__}, cfg.backend must be "{self._BACKEND}", '
+        f'got "{cfg.backend}"'
+      )
       raise ValueError(msg)
 
     if spec is not None:
@@ -189,7 +219,9 @@ class MuJoCoSimulation:
       device=device,
     )
 
-    self._data = MuJoCoSimData(
+    # mujoco.rollout only writes qpos/qvel/sensordata back; _build_data lets the
+    # WithKinematics subclass attach the derived-kinematics buffers it needs.
+    self._data = self._build_data(
       nworld=num_envs,
       time=self._default_time.clone(),
       qpos=self._default_qpos.clone(),
@@ -226,6 +258,14 @@ class MuJoCoSimulation:
     self._result_state_buf = np.zeros((num_envs, 1, self._nstate), dtype=np.float64)
     self._result_sensordata_buf = np.zeros((num_envs, 1, nsensordata), dtype=np.float64)
 
+  def _build_data(self, **kwargs: Any) -> MuJoCoSimData:
+    """Construct the data container from the common fields.
+
+    Overridden by MuJoCoSimulationWithKinematics to attach the derived-kinematics
+    buffers. Called from __init__ after mj_model/mj_data/num_envs/device are set.
+    """
+    return MuJoCoSimData(**kwargs)
+
   @property
   def mj_model(self) -> mujoco.MjModel:
     return self._mj_model
@@ -234,10 +274,13 @@ class MuJoCoSimulation:
   def mj_data(self) -> mujoco.MjData:
     """Scratch MjData for the native viewer.
 
-    The sim never writes to this buffer; mujoco.rollout advances its own
+    The base sim never writes to this buffer; mujoco.rollout advances its own
     per-thread MjData. The native viewer is responsible for syncing the
     current sim state (qpos, qvel, ctrl, mocap_pos/quat, xfrc_applied)
     into this buffer and calling mj_forward before each rendered frame.
+
+    Exception: MuJoCoSimulationWithKinematics uses this buffer as the scratch for
+    its kinematics engine, so it is forwarded on every step()/reset()/forward().
     """
     return self._mj_data
 
@@ -260,6 +303,11 @@ class MuJoCoSimulation:
     """
     # The float32->float64 upcast into _state_buf/_ctrl_buf copies on all paths.
     # .cpu() is a no-op on CPU tensors; on GPU tensors it does a device-to-host transfer.
+    # _data.time is [N]; the _slice_time column is [N, 1], so reshape to match
+    # (mirrors the .squeeze(-1) on the store-back path in _store_rollout_results).
+    self._state_buf[:, self._slice_time] = (
+      self._data.time.cpu().numpy().reshape(self.num_envs, -1)
+    )
     self._state_buf[:, self._slice_qpos] = self._data.qpos.cpu().numpy()
     self._state_buf[:, self._slice_qvel] = self._data.qvel.cpu().numpy()
     self._ctrl_buf[:, 0, self._slice_ctrl] = self._data.ctrl.cpu().numpy()
@@ -376,17 +424,39 @@ class MuJoCoSimulation:
 class MuJoCoKinematics:
   """Class to compute kinematic data from MjData that MuJoCoSimulation does not compute.
 
-  This class is only intended for use by the viewer, which requires kinematic data for
-  all bodies. RL training with the MuJoCo backend should use sensors to compute kinematic
-  data.
+  mujoco.rollout only writes qpos/qvel/sensordata back to the sim, so body/geom poses
+  and com-based quantities must be recomputed from qpos/qvel. ``forward`` runs
+  ``mj_kinematics -> mj_comPos -> mj_comVel`` on a scratch MjData for every env and
+  fills body_xpos/body_xmat/body_xquat/subtree_com/cvel (plus mocap/ctrl snapshots).
+  That chain is sufficient for these fields and avoids the collision/constraint work a
+  full mj_forward would do.
+
+  This class is intended for consumers that require kinematic data for all bodies.
+  The viewer holds one directly; MuJoCoSimulationWithKinematics owns one internally
+  and refreshes it from step()/reset()/forward(), so most callers never construct one.
+  RL training with the plain MuJoCo backend should use sensors instead.
+
+  When the sim's ``data`` is a MuJoCoSimDataWithKinematics (the
+  ``mujoco_with_kinematics`` backend), ``forward`` additionally publishes the computed
+  fields into ``data`` so entity.data accessors observe the current state; against a
+  plain MuJoCoSimulation it only fills this object's body_* buffers.
   """
 
-  def __init__(self, sim: MuJoCoSimulation):
+  def __init__(
+    self, sim: MuJoCoSimulation, scratch_mjdata: mujoco.MjData | None = None
+  ):
     num_envs = sim.num_envs
     mj_model = sim.mj_model
-    self.scratch_mjdata: mujoco.MjData = mujoco.MjData(mj_model)
+    # Caller may supply an existing MjData to forward in place (e.g. the sim's scratch
+    # buffer the native viewer renders from); otherwise allocate a private one.
+    self.scratch_mjdata: mujoco.MjData = (
+      scratch_mjdata if scratch_mjdata is not None else mujoco.MjData(mj_model)
+    )
     self.body_xpos: np.ndarray = np.empty((num_envs, mj_model.nbody, 3))
     self.body_xmat: np.ndarray = np.empty((num_envs, mj_model.nbody, 3, 3))
+    self.body_xquat: np.ndarray = np.empty((num_envs, mj_model.nbody, 4))
+    self.subtree_com: np.ndarray = np.empty((num_envs, mj_model.nbody, 3))
+    self.cvel: np.ndarray = np.empty((num_envs, mj_model.nbody, 6))
     self._on_cpu: bool = torch.device(sim.device).type == "cpu"
     if self._on_cpu:
       # On CPU, forward() assigns views into data.qpos/data.qvel; no buffer needed.
@@ -413,7 +483,10 @@ class MuJoCoKinematics:
       self.ctrl = None
 
   def forward(self, sim: MuJoCoSimulation) -> None:
-    """Compute forward kinematics based on current sim state.
+    """Recompute derived kinematics from the current sim state, for every env.
+
+    Fills this object's body_xpos/body_xmat/body_xquat/subtree_com/cvel buffers and,
+    when ``sim.data`` is a MuJoCoSimDataWithKinematics, copies them into ``sim.data``.
 
     Args:
         sim (MuJoCoSimulation): The simulation.
@@ -426,15 +499,115 @@ class MuJoCoKinematics:
     else:
       np.copyto(self.qpos, data.qpos.cpu().numpy())
       np.copyto(self.qvel, data.qvel.cpu().numpy())
-    for i in range(sim.num_envs):
-      self.scratch_mjdata.qpos[:] = self.qpos[i]
-      self.scratch_mjdata.qvel[:] = self.qvel[i]
-      mujoco.mj_kinematics(mj_model, self.scratch_mjdata)
-      self.body_xpos[i] = self.scratch_mjdata.xpos
-      self.body_xmat[i] = self.scratch_mjdata.xmat.reshape(mj_model.nbody, 3, 3)
     if self.mocap_pos is not None:
       np.copyto(self.mocap_pos, data.mocap_pos.cpu().numpy())
     if self.mocap_quat is not None:
       np.copyto(self.mocap_quat, data.mocap_quat.cpu().numpy())
     if self.ctrl is not None:
       np.copyto(self.ctrl, data.ctrl.cpu().numpy())
+
+    mjdata = self.scratch_mjdata
+    for i in range(sim.num_envs):
+      mjdata.qpos[:] = self.qpos[i]
+      mjdata.qvel[:] = self.qvel[i]
+      # mocap drives the world pose of mocap-attached bodies, so it must be set
+      # before mj_kinematics for those bodies' xpos/xquat to be correct.
+      if self.mocap_pos is not None:
+        mjdata.mocap_pos[:] = self.mocap_pos[i]
+      if self.mocap_quat is not None:
+        mjdata.mocap_quat[:] = self.mocap_quat[i]
+      mujoco.mj_kinematics(mj_model, mjdata)
+      mujoco.mj_comPos(mj_model, mjdata)  # subtree_com (+ cdof for mj_comVel)
+      mujoco.mj_comVel(mj_model, mjdata)  # cvel
+      self.body_xpos[i] = mjdata.xpos
+      self.body_xmat[i] = mjdata.xmat.reshape(mj_model.nbody, 3, 3)
+      self.body_xquat[i] = mjdata.xquat
+      self.subtree_com[i] = mjdata.subtree_com
+      self.cvel[i] = mjdata.cvel
+
+    # Publish into sim.data only when it carries the kinematics fields. A viewer
+    # attached to a plain MuJoCoSimulation reads body_xpos/body_xmat off this object
+    # directly, so there is nothing to write back there.
+    if isinstance(data, MuJoCoSimDataWithKinematics):
+      data.xpos.copy_(torch.from_numpy(self.body_xpos))
+      data.xquat.copy_(torch.from_numpy(self.body_xquat))
+      data.subtree_com.copy_(torch.from_numpy(self.subtree_com))
+      data.cvel.copy_(torch.from_numpy(self.cvel))
+
+
+class MuJoCoSimulationWithKinematics(MuJoCoSimulation):
+  """MuJoCoSimulation that also exposes derived body kinematics in ``data``.
+
+  Selected via ``cfg.backend = "mujoco_with_kinematics"``.
+
+  The base backend leaves the body_link_*/root_* entity.data accessors unsupported
+  because mujoco.rollout does not produce xpos/xquat/subtree_com/cvel. This variant
+  adds those buffers to ``data`` and owns a MuJoCoKinematics engine that refreshes
+  them after every step(), reset(), and forward(). Consumers therefore just call
+  step()/reset()/forward() as usual; there is no separate kinematics object to keep.
+
+  The engine uses the sim's scratch mj_data (``self._mj_data``) as its working
+  buffer, so each refresh also forwards that buffer (body/geom poses), keeping the
+  native viewer and scene-snapshot source current. See the ``mj_data`` property.
+  """
+
+  _BACKEND: ClassVar[str] = "mujoco_with_kinematics"
+
+  def __init__(
+    self,
+    num_envs: int,
+    cfg: SimulationCfg,
+    model: mujoco.MjModel | None = None,
+    device: str = "cpu",
+    *,
+    spec: mujoco.MjSpec | None = None,
+  ) -> None:
+    """See MuJoCoSimulation; also builds the kinematics engine and seeds data."""
+    super().__init__(num_envs, cfg, model=model, device=device, spec=spec)
+    # Own the kinematics engine; its scratch is the sim's mj_data so refreshes also
+    # forward that buffer. Constructed after super().__init__ (needs mj_model etc.).
+    self._kinematics = MuJoCoKinematics(self, scratch_mjdata=self._mj_data)
+    # Seed data.xpos/... and mj_data from the initial state.
+    self._refresh_kinematics()
+
+  def _build_data(self, **kwargs: Any) -> MuJoCoSimDataWithKinematics:
+    mj_data = self._mj_data
+    num_envs = self.num_envs
+
+    def _seed(field: np.ndarray) -> torch.Tensor:
+      # [d...] -> [N, d...] float32, aliased to torch so MuJoCoKinematics writes
+      # through to data readers.
+      tiled = np.repeat(np.expand_dims(field.astype(np.float32), 0), num_envs, axis=0)
+      return torch.from_numpy(tiled)
+
+    return MuJoCoSimDataWithKinematics(
+      **kwargs,
+      xpos=_seed(mj_data.xpos),
+      xquat=_seed(mj_data.xquat),
+      subtree_com=_seed(mj_data.subtree_com),
+      cvel=_seed(mj_data.cvel),
+    )
+
+  def _refresh_kinematics(self) -> None:
+    """Recompute derived body kinematics into data (and the scratch mj_data)."""
+    self._kinematics.forward(self)
+
+  def step(self) -> None:
+    """Refresh derived body kinematics for the current state, then advance physics.
+
+    The refresh runs before the rollout, so after step() the kinematics in ``data``
+    (and the scratch mj_data) reflect the pre-step qpos/qvel — the state callers
+    observe before the physics advance — and lag the post-step qpos by one step.
+    """
+    self._refresh_kinematics()
+    super().step()
+
+  def reset(self, env_ids: torch.Tensor | None = None) -> None:
+    """Reset the given envs, then refresh derived body kinematics."""
+    super().reset(env_ids)
+    self._refresh_kinematics()
+
+  def forward(self) -> None:
+    """Refresh sensordata (via rollout), then derived body kinematics."""
+    super().forward()
+    self._refresh_kinematics()
