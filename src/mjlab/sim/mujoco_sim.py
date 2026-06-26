@@ -1,5 +1,6 @@
 """MuJoCo simulation using mujoco.rollout."""
 
+import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -9,6 +10,7 @@ import numpy as np
 import psutil
 import torch
 
+from mjlab.managers.event_manager import RecomputeLevel
 from mjlab.sim.sim import SimulationCfg
 
 if TYPE_CHECKING:
@@ -66,17 +68,139 @@ class MuJoCoSimDataWithKinematics(MuJoCoSimData):
   cvel: torch.Tensor  # [N, nbody, 6]
 
 
-# TODO: MuJoCoModelBridge should be expanded to expose more information from the MjModel. jnt_range
-# is just a starting point.
-@dataclass
+class MuJoCoModelField:
+  """Write-through bridge tensor for a single per-entity model field.
+
+  Wraps a [N, nentity, ...] tensor. __setitem__ writes to the tensor and
+  immediately copies the updated env rows to the per-env MjModel numpy arrays,
+  so read-after-write is always consistent (no separate sync step needed).
+  """
+
+  def __init__(
+    self,
+    data: torch.Tensor,
+    env_models: list[mujoco.MjModel],
+    field: str,
+  ) -> None:
+    self._data = data
+    self._env_models = env_models  # mutated in-place by expand_model_fields
+    self._field = field
+
+  def __getitem__(self, key: Any) -> torch.Tensor:
+    return self._data[key]
+
+  def __setitem__(self, key: Any, value: Any) -> None:
+    env_key = key[0] if isinstance(key, tuple) else key
+    # All DR write sites should use integer, tensor, or list keys — never a bare slice.
+    if isinstance(env_key, slice):
+      raise TypeError(
+        f"MuJoCoModelField does not support slice indexing at the env "
+        f"dimension; got key={key!r}. Use an explicit env_ids tensor."
+      )
+    num_envs = self._data.shape[0]
+    if len(self._env_models) != num_envs:
+      raise RuntimeError(
+        f"MuJoCoModelField.__setitem__ called before expand_model_fields: "
+        f"_env_models has {len(self._env_models)} entries but num_envs={num_envs}. "
+        "Call sim.expand_model_fields() before any DR write."
+      )
+    self._data[key] = value
+    env_ids = torch.as_tensor(env_key).flatten().unique()
+    # Slice only the affected rows to avoid a full device-to-host transfer.
+    rows = self._data[env_ids].cpu().numpy()
+    for idx, i in enumerate(env_ids.tolist()):
+      numpy_arr = getattr(self._env_models[i], self._field)
+      numpy_arr[:] = rows[idx].reshape(numpy_arr.shape)
+
+  def __len__(self) -> int:
+    return len(self._data)
+
+  def __repr__(self) -> str:
+    return (
+      f"MuJoCoModelField(field={self._field!r}, "
+      f"shape={self._data.shape}, dtype={self._data.dtype})"
+    )
+
+  def __getattr__(self, name: str) -> Any:
+    """All unknown attributes are passed through to _data."""
+    if name == "_data":
+      # Without this check, accesing self._data before it's initialized would
+      # cause infinite recursion
+      raise AttributeError(name)
+    return getattr(self._data, name)
+
+  @property
+  def shape(self) -> torch.Size:
+    return self._data.shape
+
+  @property
+  def dtype(self) -> torch.dtype:
+    return self._data.dtype
+
+  @property
+  def device(self) -> torch.device:
+    return self._data.device
+
+
 class MuJoCoModelBridge:
   """Model bridge for the MuJoCo backend.
 
-  Mirrors the mjwarp.Model interface for the subset of fields entity.initialize()
-  reads: jnt_range.
+  Lazily wraps per-entity MjModel fields as write-through MuJoCoModelField
+  tensors. Writes to these tensors immediately sync the updated env rows to
+  the per-env MjModel numpy arrays, keeping the tensor and MjModel consistent.
+
+  Special cases:
+  - ``geom_type``: read-only 1D plain tensor (DR never writes geometry types).
   """
 
-  jnt_range: torch.Tensor  # [N, njnt, 2]
+  def __init__(
+    self,
+    num_envs: int,
+    template: mujoco.MjModel,
+    env_models: list[mujoco.MjModel],
+    device: str,
+  ) -> None:
+    self._num_envs = num_envs
+    self._template = template
+    self._env_models = env_models  # same list as MuJoCoSimulation._env_models
+    self._device = device
+    self._field_cache: dict[str, MuJoCoModelField] = {}
+
+    # geom_type is (ngeom,) int, not per-world, so it doesn't need to be a MuJoCoModelField
+    self.geom_type: torch.Tensor = torch.tensor(
+      self._template.geom_type, dtype=torch.int32, device=self._device
+    )
+
+  def __getattr__(self, name: str) -> MuJoCoModelField:
+    """Pass MuJoCoModelBridge.<field_name> access through to the environment models.
+
+    Lazily creates a MuJoCoModelField for each field.
+    """
+    if name.startswith("_"):
+      # No model field starts with underscore, so any unknown attribute access
+      # starting with an underscore is a missing attribute of MuJoCoModelBridge,
+      # not a field to look up in the model.
+      msg = f"'MuJoCoModelBridge' object has no attribute '{name}'"
+      raise AttributeError(msg)
+
+    if name not in self._field_cache:
+      arr: np.ndarray = getattr(self._template, name)
+      stacked = np.tile(arr, (self._num_envs,) + (1,) * arr.ndim)
+      # geom_aabb is stored flat (ngeom, 6) in numpy but warp/DR code expects
+      # (ngeom, 2, 3) — reshape so the tensor layout matches.
+      if name == "geom_aabb" and stacked.ndim == 3 and stacked.shape[-1] == 6:
+        stacked = stacked.reshape(self._num_envs, stacked.shape[1], 2, 3)
+
+      # Float MjModel fields are stored as float64 (mjtNum); downcast to
+      # float32 to match the rest of the public tensor surface. Integer
+      # fields (e.g., geom_contype) preserve their native dtype so the
+      # write-through sync round-trips into the int MjModel arrays without
+      # lossy float casting.
+      dtype = torch.float32 if np.issubdtype(arr.dtype, np.floating) else None
+      tensor = torch.as_tensor(stacked.copy(), dtype=dtype).to(self._device)
+      self._field_cache[name] = MuJoCoModelField(tensor, self._env_models, name)
+
+    return self._field_cache[name]
 
 
 class MuJoCoSimulation:
@@ -238,12 +362,20 @@ class MuJoCoSimulation:
       ),
     )
 
-    # [njnt, 2] → [N, njnt, 2]; use repeat() so each env has a writable copy.
-    jnt_range = torch.tensor(mj_model.jnt_range, dtype=torch.float32, device=device)
-    self._model = MuJoCoModelBridge(
-      jnt_range=jnt_range.unsqueeze(0).repeat(num_envs, 1, 1)
-    )
+    # WARNING: MuJoCoModelField instances hold a direct reference to self._env_models,
+    # so it should never be reassigned, only modified in-place. To replace all the
+    # models, use self._env_models.clear() and self._env_models.extend().
+    self._env_models: list[mujoco.MjModel] = [mj_model]
 
+    self._mj_models_expanded: bool = False
+    self._default_fields: dict[str, torch.Tensor] = {}
+    self._expanded_field_names: set[str] = set()
+    self._model = MuJoCoModelBridge(
+      num_envs=num_envs,
+      template=mj_model,
+      env_models=self._env_models,
+      device=self.device,
+    )
     nthread = min(
       num_envs, psutil.cpu_count(logical=True) or 1
     )  # psutil.cpu_count() returns None if undetermined
@@ -294,7 +426,7 @@ class MuJoCoSimulation:
 
   @property
   def expanded_fields(self) -> set[str]:
-    return set()
+    return self._expanded_field_names
 
   def _run_rollout(self) -> None:
     """Pack current state into numpy buffers and run mujoco.rollout for one step.
@@ -319,8 +451,9 @@ class MuJoCoSimulation:
         self._data.mocap_quat.cpu().numpy().reshape(self.num_envs, -1)
       )
 
+    model = self._env_models if self._mj_models_expanded else self._mj_model
     self._rollout.rollout(
-      model=self._mj_model,
+      model=model,
       data=self._thread_data,
       initial_state=self._state_buf,
       control=self._ctrl_buf,
@@ -415,10 +548,64 @@ class MuJoCoSimulation:
       self._sensor_context = None
 
   def expand_model_fields(self, fields: tuple[str, ...]) -> None:
-    """No-op: per-env model copies are not implemented for the MuJoCo backend."""
+    """Expand model to per-env copies, enabling per-env domain randomization.
 
-  def recompute_constants(self, level: object) -> None:
-    """No-op: no per-env constants to recompute for the MuJoCo backend."""
+    Args:
+        fields: Names of model fields that will be written per-env. Used only
+            to update ``expanded_fields``; all fields are available for write
+            after expansion regardless.
+    """
+    if not fields:
+      return
+    self._expanded_field_names.update(fields)
+    if self._mj_models_expanded:
+      return
+    new_models = [copy.copy(self._mj_model) for _ in range(self.num_envs)]
+    self._env_models.clear()
+    self._env_models.extend(new_models)
+    self._mj_models_expanded = True
+    nthread = len(self._thread_data)
+    # Thread data is only used for scratch, so it's safe just to use env_models[0].
+    # All that models is the shape of the data, which must be the same for all envs.
+    self._thread_data = [mujoco.MjData(self._env_models[0]) for _ in range(nthread)]
+
+  def recompute_constants(self, level: RecomputeLevel) -> None:
+    """Recompute derived model constants after domain randomization.
+
+    Runs mujoco.mj_setConst on every per-env MjModel using a single shared
+    MjData scratch.
+
+    Args:
+        level: Minimum recompute level required. ``RecomputeLevel.none`` is a no-op.
+    """
+    if level == RecomputeLevel.none:
+      return
+    scratch = mujoco.MjData(self._env_models[0])
+    for mj_model in self._env_models:
+      mujoco.mj_setConst(mj_model, scratch)
+
+  def get_default_field(self, field: str) -> torch.Tensor:
+    """Return the compile-time default value for a model field, cached for reuse.
+
+    Returns the original values from the template MjModel before any
+    domain randomization is applied.
+
+    Args:
+        field: Name of the model field (e.g. ``"body_mass"``).
+
+    Returns:
+        A ``[nentity, ...]`` float32 tensor on ``self.device``.
+    """
+    if field not in self._default_fields:
+      arr = getattr(self._mj_model, field)
+      self._default_fields[field] = torch.as_tensor(
+        arr.copy(), dtype=torch.float32, device=self.device
+      )
+    return self._default_fields[field]
+
+  @property
+  def per_world_default_fields(self) -> set[str]:
+    return set()
 
 
 class MuJoCoKinematics:

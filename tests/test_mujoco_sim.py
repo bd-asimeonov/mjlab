@@ -1,5 +1,3 @@
-# Boston Dynamics, Inc. Confidential Information.
-# Copyright 2026. All Rights Reserved.
 """Characterization tests for the MuJoCo simulation backend."""
 
 import mujoco

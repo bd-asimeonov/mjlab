@@ -101,14 +101,11 @@ class ViserPlayViewer(BaseViewer):
     self._pending_update_reasons: set[UpdateReason] = set()
 
     # Create MjlabViserScene for all 3D visualization (with debug visualization enabled).
-    # MuJoCoSimulation has no per-world model fields, so pass sim_model=None to
-    # avoid incorrectly applying mjwarp-specific workarounds (e.g. disabling
-    # sameframe shortcuts) to the host MjModel.
     self._scene = MjlabViserScene(
       server=self._server,
       mj_model=sim.mj_model,
       num_envs=self.env.num_envs,
-      sim_model=None if isinstance(sim, MuJoCoSimulation) else sim.model,
+      sim_model=sim.model,
       expanded_fields=sim.expanded_fields,
     )
     if isinstance(sim, MuJoCoSimulation):

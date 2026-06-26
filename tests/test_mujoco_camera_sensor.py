@@ -1,5 +1,3 @@
-# Boston Dynamics, Inc. Confidential Information.
-# Copyright 2026. All Rights Reserved.
 """Tests for CameraSensor on the MuJoCo backend (MuJoCoSensorContext)."""
 
 from __future__ import annotations
