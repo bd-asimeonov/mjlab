@@ -1,5 +1,7 @@
 """MuJoCo simulation using mujoco.rollout."""
 
+from __future__ import annotations
+
 import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -14,6 +16,7 @@ from mjlab.managers.event_manager import RecomputeLevel
 from mjlab.sim.sim import SimulationCfg
 
 if TYPE_CHECKING:
+  from mjlab.envs.manager_based_rl_env import ManagerBasedRlEnvCfg
   from mjlab.sensor.mujoco_sensor_context import MuJoCoSensorContext
 
 
@@ -66,6 +69,8 @@ class MuJoCoSimDataWithKinematics(MuJoCoSimData):
   xquat: torch.Tensor  # [N, nbody, 4]
   subtree_com: torch.Tensor  # [N, nbody, 3]
   cvel: torch.Tensor  # [N, nbody, 6]
+  site_xpos: torch.Tensor  # [N, nsite, 3]
+  site_xmat: torch.Tensor  # [N, nsite, 3, 3]
 
 
 class MuJoCoModelField:
@@ -607,6 +612,17 @@ class MuJoCoSimulation:
   def per_world_default_fields(self) -> set[str]:
     return set()
 
+  # Environment and Model setup methods
+
+  @classmethod
+  def setup_cfg(cls, cfg: ManagerBasedRlEnvCfg) -> None:
+    """Apply sim backend-specific fixups to the environment configuration."""
+    del cfg  # unused
+
+  def setup_model(self, model: mujoco.MjModel) -> None:
+    """Apply sim backend-specific fixups to the model."""
+    del model  # unused
+
 
 class MuJoCoKinematics:
   """Class to compute kinematic data from MjData that MuJoCoSimulation does not compute.
@@ -614,9 +630,9 @@ class MuJoCoKinematics:
   mujoco.rollout only writes qpos/qvel/sensordata back to the sim, so body/geom poses
   and com-based quantities must be recomputed from qpos/qvel. ``forward`` runs
   ``mj_kinematics -> mj_comPos -> mj_comVel`` on a scratch MjData for every env and
-  fills body_xpos/body_xmat/body_xquat/subtree_com/cvel (plus mocap/ctrl snapshots).
-  That chain is sufficient for these fields and avoids the collision/constraint work a
-  full mj_forward would do.
+  fills body_xpos/body_xmat/body_xquat/subtree_com/cvel/site_xpos/site_xmat (plus
+  mocap/ctrl snapshots). That chain is sufficient for these fields and avoids the
+  collision/constraint work a full mj_forward would do.
 
   This class is intended for consumers that require kinematic data for all bodies.
   The viewer holds one directly; MuJoCoSimulationWithKinematics owns one internally
@@ -644,6 +660,8 @@ class MuJoCoKinematics:
     self.body_xquat: np.ndarray = np.empty((num_envs, mj_model.nbody, 4))
     self.subtree_com: np.ndarray = np.empty((num_envs, mj_model.nbody, 3))
     self.cvel: np.ndarray = np.empty((num_envs, mj_model.nbody, 6))
+    self.site_xpos: np.ndarray = np.empty((num_envs, mj_model.nsite, 3))
+    self.site_xmat: np.ndarray = np.empty((num_envs, mj_model.nsite, 3, 3))
     self._on_cpu: bool = torch.device(sim.device).type == "cpu"
     if self._on_cpu:
       # On CPU, forward() assigns views into data.qpos/data.qvel; no buffer needed.
@@ -672,8 +690,9 @@ class MuJoCoKinematics:
   def forward(self, sim: MuJoCoSimulation) -> None:
     """Recompute derived kinematics from the current sim state, for every env.
 
-    Fills this object's body_xpos/body_xmat/body_xquat/subtree_com/cvel buffers and,
-    when ``sim.data`` is a MuJoCoSimDataWithKinematics, copies them into ``sim.data``.
+    Fills this object's body_xpos/body_xmat/body_xquat/subtree_com/cvel/site_xpos/
+    site_xmat buffers and, when ``sim.data`` is a MuJoCoSimDataWithKinematics, copies
+    them into ``sim.data``.
 
     Args:
         sim (MuJoCoSimulation): The simulation.
@@ -711,6 +730,8 @@ class MuJoCoKinematics:
       self.body_xquat[i] = mjdata.xquat
       self.subtree_com[i] = mjdata.subtree_com
       self.cvel[i] = mjdata.cvel
+      self.site_xpos[i] = mjdata.site_xpos
+      self.site_xmat[i] = mjdata.site_xmat.reshape(mj_model.nsite, 3, 3)
 
     # Publish into sim.data only when it carries the kinematics fields. A viewer
     # attached to a plain MuJoCoSimulation reads body_xpos/body_xmat off this object
@@ -720,6 +741,8 @@ class MuJoCoKinematics:
       data.xquat.copy_(torch.from_numpy(self.body_xquat))
       data.subtree_com.copy_(torch.from_numpy(self.subtree_com))
       data.cvel.copy_(torch.from_numpy(self.cvel))
+      data.site_xpos.copy_(torch.from_numpy(self.site_xpos))
+      data.site_xmat.copy_(torch.from_numpy(self.site_xmat))
 
 
 class MuJoCoSimulationWithKinematics(MuJoCoSimulation):
@@ -773,6 +796,8 @@ class MuJoCoSimulationWithKinematics(MuJoCoSimulation):
       xquat=_seed(mj_data.xquat),
       subtree_com=_seed(mj_data.subtree_com),
       cvel=_seed(mj_data.cvel),
+      site_xpos=_seed(mj_data.site_xpos),
+      site_xmat=_seed(mj_data.site_xmat.reshape(-1, 3, 3)),
     )
 
   def _refresh_kinematics(self) -> None:

@@ -23,6 +23,7 @@ _CARTPOLE_XML = """
       <body name="pole">
         <joint name="hinge_1" type="hinge" axis="0 1 0"/>
         <geom type="capsule" fromto="0 0 0 0 0 1" size="0.045" mass="0.1"/>
+        <site name="tip" pos="0 0 1"/>
       </body>
     </body>
   </worldbody>
@@ -161,6 +162,10 @@ def test_kinematics_matches_mj_forward(
     np.testing.assert_allclose(
       kin.body_xmat[i], ref.xmat.reshape(mj_model.nbody, 3, 3), atol=1e-9
     )
+    np.testing.assert_allclose(kin.site_xpos[i], ref.site_xpos, atol=1e-9)
+    np.testing.assert_allclose(
+      kin.site_xmat[i], ref.site_xmat.reshape(mj_model.nsite, 3, 3), atol=1e-9
+    )
 
 
 def test_kinematics_shared_scratch_refreshes_mjdata(mj_model: mujoco.MjModel):
@@ -199,7 +204,7 @@ def _assert_data_matches_qpos(
   qpos: np.ndarray | None = None,
   qvel: np.ndarray | None = None,
 ) -> None:
-  """data.xpos/xquat/subtree_com/cvel reflect a full mj_forward of qpos/qvel.
+  """data fields reflect a full mj_forward of qpos/qvel.
 
   Defaults to the sim's current data.qpos/qvel, which is what forward() and reset()
   leave the kinematics consistent with. step() refreshes kinematics from the
@@ -221,6 +226,14 @@ def _assert_data_matches_qpos(
       sim.data.subtree_com[i].cpu().numpy(), ref.subtree_com, atol=1e-5
     )
     np.testing.assert_allclose(sim.data.cvel[i].cpu().numpy(), ref.cvel, atol=1e-5)
+    np.testing.assert_allclose(
+      sim.data.site_xpos[i].cpu().numpy(), ref.site_xpos, atol=1e-5
+    )
+    np.testing.assert_allclose(
+      sim.data.site_xmat[i].cpu().numpy(),
+      ref.site_xmat.reshape(mj_model.nsite, 3, 3),
+      atol=1e-5,
+    )
 
 
 def test_with_kinematics_step_forward_reset_refresh_data(mj_model: mujoco.MjModel):

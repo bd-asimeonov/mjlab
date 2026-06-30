@@ -253,7 +253,11 @@ class TerrainEntity(Entity):
   # Private methods.
 
   def _import_ground_plane(self, name: str) -> None:
-    self._spec.worldbody.add_body(name=name).add_geom(
+    ground_body = self._spec.worldbody.add_body(
+      name=name,
+      pos=self.cfg.init_state.pos,
+    )
+    ground_body.add_geom(
       name=name,
       type=mujoco.mjtGeom.mjGEOM_PLANE,
       size=(0, 0, 0.01),

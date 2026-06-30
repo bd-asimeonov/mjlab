@@ -182,6 +182,133 @@ def test_compile_scene_with_entities(scene_with_entities_cfg, device):
   assert any("robot/" in name for name in body_names)
 
 
+def test_plain_attach_without_namespace(device):
+  """Entities with namespace=False are attached without a prefix.
+
+  Verifies both that element names land unprefixed in the merged spec and that
+  the data path (entity indexing) still resolves to the correct global ids.
+  """
+  namespaced_xml = """
+    <mujoco>
+      <worldbody>
+        <body name="base" pos="0 0 1">
+          <freejoint name="free_joint"/>
+          <geom name="base_geom" type="box" size="0.2 0.2 0.1" mass="1.0"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+  plain_xml = """
+    <mujoco>
+      <worldbody>
+        <body name="plain_body" pos="0 0 2">
+          <freejoint name="plain_joint"/>
+          <geom name="plain_geom" type="box" size="0.1 0.1 0.1" mass="1.0"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+  cfg = SceneCfg(
+    num_envs=1,
+    entities={
+      "robot": EntityCfg(spec_fn=lambda: mujoco.MjSpec.from_string(namespaced_xml)),
+      "world": EntityCfg(
+        spec_fn=lambda: mujoco.MjSpec.from_string(plain_xml),
+        namespace=False,
+      ),
+    },
+  )
+  scene = Scene(cfg, device)
+  model = scene.compile()
+
+  # Resolved attach prefixes are the single source of truth consumed by
+  # collect_variant_info; the namespaced entity keeps its "<key>/" prefix while
+  # the plain entity maps to "".
+  assert scene._entity_prefixes == {"robot": "robot/", "world": ""}
+
+  body_names = [model.body(i).name for i in range(model.nbody)]
+  # Namespaced entity bodies are prefixed; plain entity bodies are verbatim.
+  assert "robot/base" in body_names
+  assert "plain_body" in body_names
+  assert not any(name.startswith("world/") for name in body_names)
+
+  # The data path must keep working for both entities.
+  data = mujoco.MjData(model)
+  mujoco.mj_resetData(model, data)
+  wp_model = WarpBridge(mjwarp.put_model(model), nworld=scene.num_envs)
+  wp_data = WarpBridge(mjwarp.put_data(model, data, nworld=scene.num_envs))
+  scene.initialize(model, wp_model, wp_data)  # type: ignore
+
+  robot = scene["robot"]
+  world = scene["world"]
+  assert isinstance(robot, Entity)
+  assert isinstance(world, Entity)
+  assert int(robot.indexing.root_body_id) == model.body("robot/base").id
+  assert int(world.indexing.root_body_id) == model.body("plain_body").id
+
+
+def test_unwrapped_fixed_base_lifecycle(device):
+  """A world-welded fixed-base entity survives the full init/reset lifecycle.
+
+  Without mocap wrapping a fixed-base entity has ``is_mocap=False`` and
+  ``mocap_id=None`` -- a combination that previously only occurred for
+  floating-base entities. This verifies that ``Scene.initialize`` and
+  ``Scene.reset`` don't assume fixed-base implies mocap (which would raise via the
+  ``write_mocap_pose`` guard).
+  """
+  robot_xml = """
+    <mujoco>
+      <worldbody>
+        <body name="base" pos="0 0 0.5">
+          <geom name="base_geom" type="cylinder" size="0.1 0.05" mass="5.0"/>
+          <body name="link1" pos="0 0 0.1">
+            <joint name="joint1" type="hinge" axis="0 0 1" range="-3.14 3.14"/>
+            <geom name="link1_geom" type="box" size="0.05 0.05 0.2" mass="1.0"/>
+          </body>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+  cfg = SceneCfg(
+    num_envs=1,
+    entities={
+      "robot": EntityCfg(
+        spec_fn=lambda: mujoco.MjSpec.from_string(robot_xml),
+        wrap_fixed_base_with_mocap=False,
+        articulation=EntityArticulationInfoCfg(
+          actuators=(
+            BuiltinPositionActuatorCfg(
+              target_names_expr=("joint1",),
+              effort_limit=1.0,
+              stiffness=1.0,
+              damping=1.0,
+            ),
+          )
+        ),
+      ),
+    },
+  )
+  scene = Scene(cfg, device)
+  model = scene.compile()
+
+  # No mocap body was introduced; the robot base is welded directly under world.
+  assert model.nmocap == 0
+  robot = scene["robot"]
+  assert isinstance(robot, Entity)
+  assert robot.is_fixed_base is True
+  assert robot.is_mocap is False
+
+  data = mujoco.MjData(model)
+  mujoco.mj_resetData(model, data)
+  wp_model = WarpBridge(mjwarp.put_model(model), nworld=scene.num_envs)
+  wp_data = WarpBridge(mjwarp.put_data(model, data, nworld=scene.num_envs))
+  scene.initialize(model, wp_model, wp_data)  # type: ignore
+
+  assert robot.indexing.mocap_id is None
+  # The lifecycle must not attempt a mocap write for this non-mocap entity.
+  scene.reset()
+
+
 def test_write_zip(minimal_scene_cfg, tmp_path, device):
   """Test exporting scene to zip file."""
   scene = Scene(minimal_scene_cfg, device)

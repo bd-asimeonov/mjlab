@@ -442,6 +442,29 @@ def test_fixed_base_initial_position():
   np.testing.assert_allclose(mocap_body.quat, [0.7071, 0.7071, 0.0, 0.0], atol=1e-4)
 
 
+def test_unwrapped_fixed_base_welds_to_world():
+  """Fixed-base entity welds directly to world when mocap-wrapping is disabled."""
+  cfg = EntityCfg(
+    spec_fn=lambda: mujoco.MjSpec.from_string(FIXED_BASE_XML),
+    init_state=EntityCfg.InitialStateCfg((1.0, 2.0, 3.0), (0.7071, 0.7071, 0.0, 0.0)),
+    wrap_fixed_base_with_mocap=False,
+  )
+  entity = Entity(cfg)
+
+  # No mocap wrapper: the entity's own body is the root directly under world.
+  assert entity.is_fixed_base is True
+  assert entity.is_mocap is False
+  assert entity.root_body.name == "object"
+  assert "mocap_base" not in entity.body_names
+
+  model = entity.compile()
+  assert model.nmocap == 0
+  # init_state is applied to the real root body, not a mocap wrapper.
+  object_body = model.body("object")
+  np.testing.assert_allclose(object_body.pos, [1.0, 2.0, 3.0], rtol=1e-6)
+  np.testing.assert_allclose(object_body.quat, [0.7071, 0.7071, 0.0, 0.0], atol=1e-4)
+
+
 def test_keyframe_ctrl_maps_joint_pos_to_actuators():
   """Test keyframe ctrl values match init_state joint positions."""
   cfg = EntityCfg(

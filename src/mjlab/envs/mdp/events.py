@@ -145,9 +145,14 @@ def reset_root_state_uniform(
   # Fixed-based entities with mocap=True.
   if asset.is_fixed_base:
     if not asset.is_mocap:
-      raise ValueError(
+      # A world-welded entity (wrap_fixed_base_with_mocap=False) has no mocap body
+      # and cannot be repositioned at runtime, so there is nothing to reset.
+      if not asset.cfg.wrap_fixed_base_with_mocap:
+        return
+      msg = (
         f"Cannot reset root state for fixed-base non-mocap entity '{asset_cfg.name}'."
       )
+      raise ValueError(msg)
 
     default_root_state = asset.data.default_root_state
     assert default_root_state is not None

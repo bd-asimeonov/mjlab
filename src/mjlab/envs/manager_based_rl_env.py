@@ -37,8 +37,10 @@ from mjlab.managers.reward_manager import RewardManager, RewardTermCfg
 from mjlab.managers.termination_manager import TerminationManager, TerminationTermCfg
 from mjlab.scene import Scene
 from mjlab.scene.scene import SceneCfg
-from mjlab.sim import SimulationCfg
+from mjlab.sim import SimulationCfg, registry
+from mjlab.sim.interface import SimulationProtocol
 from mjlab.sim.mujoco_sim import MuJoCoSimulation, MuJoCoSimulationWithKinematics
+from mjlab.sim.registry import get_simulation_backend
 from mjlab.sim.sim import Simulation
 from mjlab.utils import random as random_utils
 from mjlab.utils.logging import print_info
@@ -195,32 +197,53 @@ class ManagerBasedRlEnv:
     # Scratch buffer for per-env command dt; see step().
     self._command_dt = torch.zeros(self.cfg.scene.num_envs, device=device)
 
-    # Initialize scene and simulation.
+    # Figure out the sim backend class.
+    sim_cls: type[SimulationProtocol]
+    match self.cfg.sim.backend:
+      case registry.BACKEND_MJWARP:
+        sim_cls = Simulation  # type: ignore
+      case registry.BACKEND_MUJOCO:
+        sim_cls = MuJoCoSimulation  # type: ignore
+      case registry.BACKEND_MUJOCO_WITH_KINEMATICS:
+        sim_cls = MuJoCoSimulationWithKinematics  # type: ignore
+      case _:
+        # Externally-registered backend, see mjlab.sim.registry.
+        sim_cls = get_simulation_backend(self.cfg.sim.backend)
+
+    # Apply any necessary corrections to the scene for compatibility with the simulation backend.
+    sim_cls.setup_cfg(self.cfg)
+
+    # Initialize scene.
     self.scene = Scene(self.cfg.scene, device=device)
-    if self.cfg.sim.backend in ("mujoco", "mujoco_with_kinematics"):
+
+    # Initialize simulation backend.
+    if sim_cls in (MuJoCoSimulation, MuJoCoSimulationWithKinematics):
       # collect_variant_info() returns an empty list for tasks that don't use mesh variants
       if self.scene.collect_variant_info():
         msg = "Mesh variants are not yet supported for MuJoCo simulation."
         raise NotImplementedError(msg)
       # The _with_kinematics variant adds derived body kinematics (xpos/xquat/
       # subtree_com/cvel) to sim.data for entity.data accessors; see MuJoCoKinematics.
-      sim_cls = (
-        MuJoCoSimulationWithKinematics
-        if self.cfg.sim.backend == "mujoco_with_kinematics"
-        else MuJoCoSimulation
-      )
-      self.sim = sim_cls(  # MuJoCoSimulation duck-types Simulation
+      self.sim = sim_cls(
         num_envs=self.scene.num_envs,
         cfg=self.cfg.sim,
         spec=self.scene.spec,
         device=device,
       )
-    else:
+    elif sim_cls == Simulation:
       self.sim = Simulation(
         num_envs=self.scene.num_envs,
         cfg=self.cfg.sim,
         spec=self.scene.spec,
         variant_info=self.scene.collect_variant_info(),
+        device=device,
+      )
+    else:
+      # Externally-registered backend (e.g. "rtsim"); see mjlab.sim.registry.
+      self.sim = sim_cls(
+        num_envs=self.scene.num_envs,
+        cfg=self.cfg.sim,
+        spec=self.scene.spec,
         device=device,
       )
 
@@ -229,6 +252,9 @@ class ManagerBasedRlEnv:
       model=self.sim.model,  # type: ignore[arg-type]
       data=self.sim.data,  # type: ignore[arg-type]
     )
+
+    # Apply any necessary corrections to the model for compatibility with the simulation backend.
+    self.sim.setup_model(self.sim.mj_model)
 
     # Wire sensor context to simulation for sense_graph.
     if self.scene.sensor_context is not None:

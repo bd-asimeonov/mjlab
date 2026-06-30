@@ -107,6 +107,22 @@ class EntityCfg:
   definition order rather than the order actuators appear in the config. XML actuators
   are excluded from sorting and always retain their declaration order.
   """
+  namespace: bool = True
+  """Prefix the entity's elements with ``"<key>/"`` when attaching to the scene.
+
+  When False, element names appear verbatim in the merged ``MjSpec`` and must 
+  be globally unique.
+  """
+
+  wrap_fixed_base_with_mocap: bool = True
+  """Auto-wrap a fixed-base entity in a ``mocap_base`` body when attaching.
+
+  When True (the default), the entity is wrapped in a ``mocap_base`` body so its
+  pose can be set per environment. When False, that wrapping is skipped and the
+  entity is welded directly to ``world``: it can't be repositioned at runtime and
+  all environments share the single ``init_state`` pose. No effect on floating-base
+  or variant entities.
+  """
 
   # Editors.
   lights: tuple[spec_cfg.LightCfg, ...] = field(default_factory=tuple)
@@ -176,8 +192,10 @@ class Entity:
 
     if isinstance(self.cfg, VariantEntityCfg):
       self._spec, self._variant_metadata = build_merged_variant_spec(self.cfg)
-    else:
+    elif self.cfg.wrap_fixed_base_with_mocap:
       self._spec = auto_wrap_fixed_base_mocap(self.cfg.spec_fn)()
+    else:
+      self._spec = self.cfg.spec_fn()
 
   @property
   def variant_metadata(self) -> VariantMetadata | None:

@@ -55,6 +55,7 @@ class Scene:
     self._cfg = scene_cfg
     self._device = device
     self._entities: dict[str, Entity] = {}
+    self._entity_prefixes: dict[str, str] = {}
     self._sensors: dict[str, Sensor] = {}
     self._terrain: TerrainEntity | None = None
     self._default_env_origins: torch.Tensor | None = None
@@ -140,7 +141,7 @@ class Scene:
     result: list[tuple[str, VariantMetadata]] = []
     for name, ent in self._entities.items():
       if ent.variant_metadata is not None:
-        result.append((f"{name}/", ent.variant_metadata))
+        result.append((self._entity_prefixes[name], ent.variant_metadata))
     return result
 
   def __getitem__(self, key: str) -> Any:
@@ -249,8 +250,10 @@ class Scene:
           " not be propagated by MjSpec.attach(). Use MujocoCfg instead.",
           stacklevel=2,
         )
+      prefix = f"{ent_name}/" if ent_cfg.namespace else ""
+      self._entity_prefixes[ent_name] = prefix
       frame = self._spec.worldbody.add_frame()
-      self._spec.attach(ent.spec, prefix=f"{ent_name}/", frame=frame)
+      self._spec.attach(ent.spec, prefix=prefix, frame=frame)
     # Add merged keyframe to scene spec.
     if key_qpos:
       combined_qpos = np.concatenate(key_qpos)
@@ -269,6 +272,7 @@ class Scene:
     terrain = TerrainEntity(self._cfg.terrain, device=self._device)
     self._terrain = terrain
     self._entities["terrain"] = terrain
+    self._entity_prefixes["terrain"] = ""
     non_default = non_default_option_fields(terrain.spec.option)
     if non_default:
       fields = ", ".join(non_default)
