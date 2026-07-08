@@ -11,6 +11,9 @@ from conftest import get_test_device, load_fixture_xml
 from mjlab.actuator import BuiltinPositionActuatorCfg
 from mjlab.entity import Entity, EntityArticulationInfoCfg, EntityCfg
 from mjlab.scene import Scene, SceneCfg
+from mjlab.sensor import CameraSensorCfg, registry
+from mjlab.sensor.registry import register_sensor_context_backend
+from mjlab.sim.mujoco_sim import MuJoCoSimulation
 from mjlab.sim.sim import Simulation, SimulationCfg
 from mjlab.sim.sim_data import WarpBridge
 
@@ -23,6 +26,16 @@ from mjlab.sim.sim_data import WarpBridge
 def device():
   """Test device fixture."""
   return get_test_device()
+
+
+@pytest.fixture(autouse=True)
+def clean_sensor_context_registry():
+  """Isolate each test from the module-level sensor context registry."""
+  saved = dict(registry._SENSOR_CONTEXT_REGISTRY)
+  registry._SENSOR_CONTEXT_REGISTRY.clear()
+  yield
+  registry._SENSOR_CONTEXT_REGISTRY.clear()
+  registry._SENSOR_CONTEXT_REGISTRY.update(saved)
 
 
 @pytest.fixture
@@ -722,3 +735,116 @@ def test_entity_with_option_flags_warns(device):
   )
   with pytest.warns(UserWarning, match="disableflags"):
     Scene(cfg, device)
+
+
+# ============================================================================
+# Render Backend Tests
+# ============================================================================
+
+_SCENE_WITH_CAMERA_XML = """
+  <mujoco>
+    <worldbody>
+      <light pos="0 0 3" dir="0 0 -1"/>
+      <geom name="floor" type="plane" size="10 10 0.1" pos="0 0 0"/>
+      <camera name="overhead_cam" pos="0 0 3" quat="1 0 0 0"
+              fovy="45" resolution="32 24"/>
+    </worldbody>
+  </mujoco>
+"""
+
+
+class _FakeSensorContextBackend:
+  """Minimal RenderSensorContextProtocol-conforming stand-in for tests."""
+
+  def __init__(self, mj_model, sim_data, camera_sensors, device):
+    self.mj_model = mj_model
+    self.sim_data = sim_data
+    self.camera_sensors = camera_sensors
+    self.device = device
+
+  @property
+  def has_cameras(self) -> bool:
+    return bool(self.camera_sensors)
+
+  def render_all(self) -> None:
+    pass
+
+  def get_rgb(self, cam_idx: int):
+    raise NotImplementedError
+
+  def get_depth(self, cam_idx: int):
+    raise NotImplementedError
+
+  def get_segmentation(self, cam_idx: int):
+    raise NotImplementedError
+
+  def close(self) -> None:
+    pass
+
+
+def _camera_scene_cfg() -> SceneCfg:
+  entity_cfg = EntityCfg(
+    spec_fn=lambda: mujoco.MjSpec.from_string(_SCENE_WITH_CAMERA_XML)
+  )
+  camera_cfg = CameraSensorCfg(
+    name="cam", camera_name="world/overhead_cam", width=8, height=8
+  )
+  return SceneCfg(
+    num_envs=1,
+    entities={"world": entity_cfg},
+    sensors=(camera_cfg,),
+  )
+
+
+def test_custom_sensor_context_backend_selected_for_mujoco_backend(device):
+  """A registered sensor context backend is used for the MuJoCo simulation backend."""
+  register_sensor_context_backend("fake", _FakeSensorContextBackend)
+  scene = Scene(_camera_scene_cfg(), device)
+  sim = MuJoCoSimulation(
+    num_envs=1, cfg=SimulationCfg(backend="mujoco"), spec=scene.spec, device=device
+  )
+  scene.initialize(
+    sim.mj_model,
+    sim.model,  # type: ignore[arg-type]
+    sim.data,  # type: ignore[arg-type]
+    sensor_context_backend="fake",
+  )
+  assert isinstance(scene.sensor_context, _FakeSensorContextBackend)
+
+
+def test_sensor_context_backend_rejected_for_mjwarp_backend(device):
+  """A non-None sensor_context_backend is rejected for the mjwarp simulation backend."""
+  register_sensor_context_backend("fake", _FakeSensorContextBackend)
+  scene = Scene(_camera_scene_cfg(), device)
+  sim = Simulation(
+    num_envs=1, cfg=SimulationCfg(backend="mjwarp"), spec=scene.spec, device=device
+  )
+  with pytest.raises(ValueError, match="sensor_context_backend"):
+    scene.initialize(
+      sim.mj_model,
+      sim.model,
+      sim.data,
+      sensor_context_backend="fake",
+    )
+
+
+def test_sensor_context_backend_rejected_for_mjwarp_backend_without_camera_sensors(
+  minimal_scene_cfg, device
+):
+  """sensor_context_backend + mjwarp is rejected even with no camera/context sensors.
+
+  This is a config-level error and must fail fast, not be silently ignored
+  just because there happen to be no sensors to build a context for.
+  """
+  register_sensor_context_backend("fake", _FakeSensorContextBackend)
+  scene = Scene(minimal_scene_cfg, device)
+  sim = Simulation(
+    num_envs=1, cfg=SimulationCfg(backend="mjwarp"), spec=scene.spec, device=device
+  )
+  with pytest.raises(ValueError, match="sensor_context_backend"):
+    scene.initialize(
+      sim.mj_model,
+      sim.model,
+      sim.data,
+      sensor_context_backend="fake",
+    )

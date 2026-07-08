@@ -251,6 +251,7 @@ class ManagerBasedRlEnv:
       mj_model=self.sim.mj_model,
       model=self.sim.model,  # type: ignore[arg-type]
       data=self.sim.data,  # type: ignore[arg-type]
+      sensor_context_backend=self.cfg.sim.sensor_context_backend,
     )
 
     # Apply any necessary corrections to the model for compatibility with the simulation backend.

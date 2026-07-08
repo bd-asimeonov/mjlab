@@ -10,6 +10,10 @@
   ``MuJoCoKinematics`` engine internally and refreshes those fields (and the scratch
   ``mj_data``) inside ``step()``/``reset()``/``forward()``, so callers just drive the
   sim — no separate kinematics object to manage. Select it via ``cfg.sim.backend``.
+- Added ``SimulationCfg.sensor_context_backend`` and
+  ``mjlab.sensor.register_sensor_context_backend`` to let external code plug
+  in an alternative camera-sensor rendering backend for the MuJoCo CPU
+  simulation path.
 
 
 ## Changed:

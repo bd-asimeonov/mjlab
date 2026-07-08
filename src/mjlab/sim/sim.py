@@ -160,6 +160,14 @@ class SimulationCfg:
   # The built-in backends are "mjwarp", "mujoco", and "mujoco_with_kinematics".
   # Additional backends may be registered via `mjlab.sim.register_simulation_backend`.
   backend: str = "mjwarp"
+  sensor_context_backend: str | None = None
+  """Sensor context backend used for camera sensors.
+
+  Only meaningful when ``backend`` resolves to the MuJoCo CPU path. If
+  ``None``, the built-in ``MuJoCoSensorContext`` is used. Otherwise, this
+  must be the name of a backend registered via
+  ``mjlab.sensor.register_sensor_context_backend``.
+  """
   nconmax: int | None = None
   """Number of contacts to allocate per world.
 

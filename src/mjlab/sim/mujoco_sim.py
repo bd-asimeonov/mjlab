@@ -17,7 +17,7 @@ from mjlab.sim.sim import SimulationCfg
 
 if TYPE_CHECKING:
   from mjlab.envs.manager_based_rl_env import ManagerBasedRlEnvCfg
-  from mjlab.sensor.mujoco_sensor_context import MuJoCoSensorContext
+  from mjlab.sensor.interface import RenderSensorContextProtocol
 
 
 @dataclass
@@ -387,7 +387,7 @@ class MuJoCoSimulation:
     self._rollout = mujoco.rollout.Rollout(nthread=nthread)
     self._thread_data = [mujoco.MjData(mj_model) for _ in range(nthread)]
 
-    self._sensor_context: "MuJoCoSensorContext | None" = None
+    self._sensor_context: "RenderSensorContextProtocol | None" = None
 
     # Pre-allocated float64 numpy buffers for mujoco.rollout (always CPU).
     self._state_buf = np.zeros((num_envs, self._nstate), dtype=np.float64)
@@ -542,8 +542,8 @@ class MuJoCoSimulation:
     if self._sensor_context is not None:
       self._sensor_context.render_all()
 
-  def set_sensor_context(self, ctx: "MuJoCoSensorContext | None") -> None:
-    """Attach a MuJoCoSensorContext (or detach by passing None)."""
+  def set_sensor_context(self, ctx: "RenderSensorContextProtocol | None") -> None:
+    """Attach a sensor context/render backend (or detach by passing None)."""
     self._sensor_context = ctx
 
   def close(self) -> None:
