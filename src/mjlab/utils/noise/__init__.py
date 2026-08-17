@@ -5,8 +5,14 @@ from mjlab.utils.noise.noise_cfg import NoiseModelCfg as NoiseModelCfg
 from mjlab.utils.noise.noise_cfg import (
   NoiseModelWithAdditiveBiasCfg as NoiseModelWithAdditiveBiasCfg,
 )
+from mjlab.utils.noise.noise_cfg import (
+  SampleAndHoldNoiseModelCfg as SampleAndHoldNoiseModelCfg,
+)
 from mjlab.utils.noise.noise_cfg import UniformNoiseCfg as UniformNoiseCfg
 from mjlab.utils.noise.noise_model import NoiseModel as NoiseModel
 from mjlab.utils.noise.noise_model import (
   NoiseModelWithAdditiveBias as NoiseModelWithAdditiveBias,
+)
+from mjlab.utils.noise.noise_model import (
+  SampleAndHoldNoiseModel as SampleAndHoldNoiseModel,
 )

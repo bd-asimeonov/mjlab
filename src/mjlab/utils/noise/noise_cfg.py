@@ -144,3 +144,48 @@ class NoiseModelWithAdditiveBiasCfg(
       raise ValueError(
         "bias_noise_cfg must be specified for NoiseModelWithAdditiveBiasCfg"
       )
+
+
+@dataclass(kw_only=True)
+class SampleAndHoldNoiseModelCfg(
+  NoiseModelCfg, class_type=noise_model.SampleAndHoldNoiseModel
+):
+  """Emit a held observation value that only refreshes on a sparse schedule.
+
+  Models an intermittently-updated / very-low-rate sensor. On a refresh step the held value is
+  replaced by ``noise_cfg.apply(current_obs)``; on all other steps the previously held value is
+  returned unchanged. With a large ``update_period`` and/or ``hold_prob`` near 1 the policy sees
+  (in the limit) only the value latched right after reset. Distinct from the delay buffer, which
+  holds a bounded *lag index* rather than freezing the *value*, and keeps only O(feat) state per
+  env (no rolling history).
+  """
+
+  update_period: int = 1
+  """Refresh cadence in control steps. A refresh is *considered* every ``update_period`` steps
+  (per env). 1 => a refresh is considered every step. Ignored when ``update_period_range`` is set."""
+
+  update_period_range: tuple[int, int] | None = None
+  """When set, sample each env's refresh cadence independently and uniformly from
+  ``[lo, hi]`` control steps (inclusive), re-sampled on reset. Randomizes the *rate* across envs
+  (models sensors running at different update frequencies), unlike ``per_env_phase`` which only
+  offsets the phase of a shared rate. Overrides ``update_period`` when not None."""
+
+  hold_prob: float = 0.0
+  """Probability in [0, 1] of SKIPPING a scheduled refresh, keeping the previously held value.
+  Lengthens holds and adds temporal correlation."""
+
+  per_env_phase: bool = True
+  """When the period > 1, give each env a random phase offset in [0, period) so envs don't all
+  refresh on the same step."""
+
+  def __post_init__(self):
+    if self.update_period < 1:
+      raise ValueError(f"update_period must be >= 1, got {self.update_period}")
+    if self.update_period_range is not None:
+      lo, hi = self.update_period_range
+      if lo < 1 or hi < lo:
+        raise ValueError(
+          f"update_period_range must satisfy 1 <= lo <= hi, got {self.update_period_range}"
+        )
+    if not 0.0 <= self.hold_prob <= 1.0:
+      raise ValueError(f"hold_prob must be in [0, 1], got {self.hold_prob}")
